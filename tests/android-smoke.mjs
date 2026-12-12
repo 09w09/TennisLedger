@@ -250,7 +250,8 @@ async function testWebImport() {
   await inPage(() => {
     const cap = window.Capacitor;
     const nativePromise = cap.nativePromise;
-    const trace = { allowLogin: false, prepared: false, read: 0, discard: 0, apply: 0, credentialsMatched: false };
+    const trace = { allowLogin: false, delay: false, prepared: null, read: 0, discard: 0, apply: 0, credentialsMatched: false };
+    const counts = { ledgers: 1, activeLedgers: 1, deletedLedgers: 0, members: 1, transactions: 1 };
     window.webImportSmokeTrace = trace;
     cap.nativePromise = async function (plugin, method, options) {
       if (plugin === "TennisLedger") {
@@ -260,16 +261,23 @@ async function testWebImport() {
             trace.credentialsMatched = options.email === "ledger-qa@example.test"
               && options.password === "synthetic-web-import-password";
             if (!trace.allowLogin) throw new Error("测试登录失败");
-            trace.prepared = true;
-            return { ledgers: 1, members: 1, transactions: 1 };
+            if (trace.delay) {
+              return new Promise((resolve) => {
+                window.finishDelayedWebImport = () => resolve({
+                  ...counts, ledgers: 99, activeLedgers: 99
+                });
+              });
+            }
+            trace.prepared = options.requestId;
+            return counts;
           case "discardWebImport":
             trace.discard += 1;
-            trace.prepared = false;
+            if (trace.prepared === options.requestId) trace.prepared = null;
             return {};
           case "applyWebImport":
             trace.apply += 1;
-            if (!trace.prepared) throw new Error("测试预览已失效");
-            trace.prepared = false;
+            if (trace.prepared !== options.requestId) throw new Error("测试预览已失效");
+            trace.prepared = null;
             return nativePromise.call(this, plugin, "importBackup", {});
         }
       }
@@ -291,9 +299,26 @@ async function testWebImport() {
   assert.equal(await inPage(() => window.webImportSmokeTrace.apply), 0);
   await expectCount(".ledger-card", 2);
 
-  await inPage(() => { window.webImportSmokeTrace.allowLogin = true; });
+  await inPage(() => {
+    window.webImportSmokeTrace.allowLogin = true;
+    window.webImportSmokeTrace.delay = true;
+  });
   await sendWebLogin();
-  await expectText("#web-import-preview-counts", "1 个账本、1 位用户、1 条流水");
+  await expectText("#web-import-read-button", "正在读取");
+  const discardsBeforeReadCancel = await inPage(() => window.webImportSmokeTrace.discard);
+  adb("shell", "input", "keyevent", "KEYCODE_BACK");
+  await quitWebImport();
+  assert.equal(await inPage(() => window.webImportSmokeTrace.discard), discardsBeforeReadCancel + 1);
+  assert.equal(await inPage(() => window.webImportSmokeTrace.apply), 0);
+  await expectCount(".ledger-card", 2);
+
+  await inPage(() => { window.webImportSmokeTrace.delay = false; });
+  await openWebImport();
+  await sendWebLogin();
+  await expectText("#web-import-preview-counts", "1 个可用账本、0 个已删除账本、1 位用户、1 条流水");
+  await inPage(() => window.finishDelayedWebImport());
+  await expectText("#web-import-preview-counts", "1 个可用账本");
+  assert.equal(await inPage(() => document.querySelector("#web-import-preview-counts").textContent.includes("99")), false);
   await expectText("#web-import-preview", "替换");
   assert.equal(await inPage(() => window.webImportSmokeTrace.apply), 0);
 
@@ -301,12 +326,12 @@ async function testWebImport() {
   await click("#web-import-preview-cancel-button");
   await quitWebImport();
   assert.equal(await inPage(() => window.webImportSmokeTrace.discard), discardsBeforePreviewCancel + 1);
-  assert.equal(await inPage(() => window.webImportSmokeTrace.prepared), false);
+  assert.equal(await inPage(() => window.webImportSmokeTrace.prepared), null);
   await expectCount(".ledger-card", 2);
 
   await openWebImport();
   await sendWebLogin();
-  await expectText("#web-import-preview-counts", "1 个账本、1 位用户、1 条流水");
+  await expectText("#web-import-preview-counts", "1 个可用账本、0 个已删除账本、1 位用户、1 条流水");
   await click("#web-import-apply-button");
   await pickerDownloads();
   await pickerTap((node) => node.text === webImportFile || node["content-desc"] === webImportFile, webImportFile);
@@ -318,7 +343,115 @@ async function testWebImport() {
   await expectText("#member-list", "网页用户");
   await expectText("#total-balance", "¥48.25");
   await expectCount("#transaction-list tr", 1);
-  console.log("PASS web import UI with simulated authentication, preview, cancellation and real SQLite replacement");
+  console.log("PASS web import UI with simulated authentication, immediate cancellation, stale-response protection, counts and real SQLite replacement");
+}
+
+async function testLedgerDisplayAndRetry() {
+  await click("#back-button");
+  await fill("#ledger-name", "窄屏验收");
+  await click("#create-ledger-form button[type=submit]");
+  await expectText(".ledger-card:last-child", "窄屏验收");
+  await click(".ledger-card:last-child button");
+  await addMember("W".repeat(60), "0.10");
+  assert(await inPage(() => {
+    const row = document.querySelector("#member-list .member-row");
+    const button = row.querySelector("button");
+    const bounds = row.getBoundingClientRect();
+    return row.scrollWidth <= row.clientWidth + 1
+      && bounds.right <= visualViewport.width + 1
+      && button.getBoundingClientRect().right <= visualViewport.width + 1;
+  }), "long member name fits the card and adjustment button stays on screen");
+
+  const note = `${"备注".repeat(96)}完整结尾`;
+  await click("#member-list button");
+  await fill("#adjust-direction", "add");
+  await fill("#adjust-amount", "0.20");
+  await fill("#adjust-note", note);
+  await click("#adjust-submit-button");
+  await expectText("#total-balance", "¥0.30");
+  const latestNoteButton = "#transaction-list tr:first-child .transaction-note-button";
+  await click(latestNoteButton);
+  await expectText("#transaction-note-text", note);
+  adb("shell", "input", "keyevent", "KEYCODE_BACK");
+  await eventually(() => inPage(() => !document.querySelector("#transaction-note-dialog").open), "full note closed");
+
+  await inPage(() => {
+    const cap = window.Capacitor;
+    const invoke = cap.nativePromise;
+    cap.nativePromise = function (plugin, method, ...rest) {
+      if (plugin === "TennisLedger" && method === "listLedgers") {
+        cap.nativePromise = invoke;
+        return Promise.reject(new Error("模拟单次列表读取失败"));
+      }
+      return invoke.call(this, plugin, method, ...rest);
+    };
+  });
+  await click("#back-button");
+  await expectText("#ledger-list-retry-button", "重试");
+  await wait(3500);
+  await expectText("#ledger-list-retry-button", "重试");
+  await click("#ledger-list-retry-button");
+  await expectText(".ledger-card:last-child", "窄屏验收");
+  console.log("PASS long names fit mobile layout, full notes can be read, and list read errors have a persistent retry");
+}
+
+async function testBackupRegressions() {
+  const createdAt = "2026-12-12T00:00:00.000000000Z";
+  const ledgerId = Number.MAX_SAFE_INTEGER;
+  const memberId = Number.MAX_SAFE_INTEGER;
+  const name = "带换行\r\n的备份账本";
+  const memberName = "带换行\r\n的成员";
+  const payload = {
+    format: "tennisledger-local",
+    version: 1,
+    ledgers: [{ id: ledgerId, name, created_at: createdAt, deleted_at: null }],
+    members: [{ id: memberId, ledger_id: ledgerId, name: memberName, balance_cents: 125, created_at: createdAt }],
+    transactions: [{
+      id: Number.MAX_SAFE_INTEGER, ledger_id: ledgerId, member_id: memberId,
+      member_name: memberName, amount_cents: 125, balance_before_cents: 0,
+      balance_after_cents: 125, note: "初始余额", created_at: createdAt
+    }]
+  };
+
+  async function restoreFixture(file, fixture) {
+    const path = join(scratch, file);
+    writeFileSync(path, JSON.stringify(fixture));
+    adb("push", path, `${downloads}/${file}`);
+    deviceFiles.add(file);
+    await showData();
+    await importDocument(file);
+  }
+
+  await restoreFixture("tennisledger-qa-backup-boundary.json", payload);
+  await expectText(".ledger-card", name);
+  await click(".ledger-card button");
+  await expectText("#total-balance", "¥1.25");
+  await expectText(".member-name", memberName);
+  await click(".danger-zone summary");
+  await click("#delete-member-button");
+  const selection = await inPage(() => document.querySelector("#delete-member-select option:nth-child(2)").value);
+  await fill("#delete-member-select", selection);
+  await fill("#delete-member-confirm-name", memberName.replace(/\r\n/g, "\n"));
+  await click("#delete-member-submit-button");
+  await expectText("#total-balance", "¥0.00");
+  await expectCount("#transaction-list tr", 1);
+  await addMember("新成员", "0.01");
+  await expectCount("#transaction-list tr", 2);
+  await click("#delete-ledger-button");
+  await fill("#delete-confirm-name", name.replace(/\r\n/g, "\n"));
+  await click("#delete-submit-button");
+  await expectText("#ledger-empty", "还没有账本");
+  await fill("#ledger-name", "极端编号后仍可新建");
+  await click("#create-ledger-form button[type=submit]");
+  await expectText(".ledger-card", "极端编号后仍可新建");
+
+  await restoreFixture("tennisledger-qa-backup-archive.json", {
+    ...payload,
+    ledgers: [{ ...payload.ledgers[0], deleted_at: createdAt }]
+  });
+  await expectText("#toast", "0 个可用账本、1 个已删除账本");
+  await expectText("#ledger-empty", "还没有账本");
+  console.log("PASS upper-bound import accepts new writes, multiline member and ledger deletion work, and archive-only counts are explicit");
 }
 
 async function run() {
@@ -477,6 +610,8 @@ async function run() {
   console.log("PASS concurrent overdraft rolls back and transaction pagination has no gaps");
 
   await testWebImport();
+  await testLedgerDisplayAndRetry();
+  await testBackupRegressions();
 }
 
 try {

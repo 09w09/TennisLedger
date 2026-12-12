@@ -17,7 +17,7 @@ body {
     #f3f4f6;
 }
 
-button, input, select { font: inherit; }
+button, input, select, textarea { font: inherit; }
 button { cursor: pointer; }
 button:disabled { cursor: not-allowed; opacity: 0.58; }
 
@@ -61,7 +61,8 @@ label {
 label small { color: #6b7280; font-weight: 400; }
 
 input,
-select {
+select,
+textarea {
   width: 100%;
   min-width: 0;
   padding: 11px 12px;
@@ -74,7 +75,8 @@ select {
 }
 
 input:focus,
-select:focus {
+select:focus,
+textarea:focus {
   border-color: #0f766e;
   box-shadow: 0 0 0 3px rgba(15, 118, 110, 0.12);
 }
@@ -317,6 +319,10 @@ button {
 .ledger-card-meta { color: #6b7280; font-size: 13px; }
 .ledger-card-actions { display: flex; align-self: end; gap: 8px; flex-wrap: wrap; }
 
+.ledger-list-status { margin-top: 14px; }
+.ledger-list-status.error { color: #991b1b; border: 1px solid #fecaca; background: #fef2f2; }
+.ledger-list-status button { margin-top: 10px; }
+
 .empty-card {
   margin-top: 14px;
   padding: 36px 22px;
@@ -406,9 +412,11 @@ button {
 }
 
 .total-box strong {
+  display: block;
   font-size: clamp(30px, 5vw, 42px);
   font-variant-numeric: tabular-nums;
   letter-spacing: -0.025em;
+  overflow-wrap: anywhere;
 }
 
 .summary-actions {
@@ -457,7 +465,7 @@ button {
 
 .member-row {
   display: grid;
-  grid-template-columns: minmax(150px, 1fr) minmax(140px, auto) auto;
+  grid-template-columns: minmax(0, 1fr) minmax(140px, auto) auto;
   gap: 16px;
   align-items: center;
   min-height: 62px;
@@ -466,15 +474,25 @@ button {
 }
 
 .member-row:last-child { border-bottom: 0; }
+.member-identity {
+  display: flex;
+  align-items: baseline;
+  min-width: 0;
+}
+
 .member-rank {
-  display: inline-block;
-  width: 28px;
+  flex: 0 0 28px;
   color: #9ca3af;
   font-size: 12px;
   font-variant-numeric: tabular-nums;
 }
 
-.member-name { font-weight: 850; }
+.member-name {
+  min-width: 0;
+  font-weight: 850;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
 
 .member-balance {
   text-align: right;
@@ -525,7 +543,31 @@ th {
 td { font-variant-numeric: tabular-nums; }
 .amount-positive { color: #047857; font-weight: 800; }
 .amount-negative { color: #b91c1c; font-weight: 800; }
-.note-cell { max-width: 300px; overflow: hidden; text-overflow: ellipsis; }
+.transaction-note-button {
+  display: block;
+  min-height: 36px;
+  max-width: min(280px, 65vw);
+  padding: 3px 0;
+  border: 0;
+  border-radius: 0;
+  color: #0f766e;
+  background: transparent;
+  overflow: hidden;
+  text-align: left;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#transaction-note-text,
+#delete-ledger-name,
+#delete-member-name {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+#delete-member-name { min-width: 0; text-align: right; }
 
 /* Dialogs */
 
@@ -552,6 +594,7 @@ td { font-variant-numeric: tabular-nums; }
 #rename-ledger-dialog,
 #delete-dialog,
 #delete-member-dialog,
+#transaction-note-dialog,
 #data-dialog,
 #web-import-dialog,
 #add-member-dialog {
@@ -569,6 +612,7 @@ td { font-variant-numeric: tabular-nums; }
 #rename-ledger-dialog::backdrop,
 #delete-dialog::backdrop,
 #delete-member-dialog::backdrop,
+#transaction-note-dialog::backdrop,
 #data-dialog::backdrop,
 #web-import-dialog::backdrop,
 #add-member-dialog::backdrop {
@@ -800,7 +844,7 @@ td { font-variant-numeric: tabular-nums; }
   .member-add-form { grid-template-columns: 1fr; }
 
   .member-row {
-    grid-template-columns: 1fr auto;
+    grid-template-columns: minmax(0, 1fr) auto;
     gap: 10px;
   }
 

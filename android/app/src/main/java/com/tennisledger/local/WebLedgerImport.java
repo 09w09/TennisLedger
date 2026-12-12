@@ -9,6 +9,10 @@ import java.io.OutputStream;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
 import javax.net.ssl.HttpsURLConnection;
 import org.json.JSONArray;
@@ -48,7 +52,32 @@ final class WebLedgerImport {
 
     @FunctionalInterface
     interface Transport {
-        Response request(String method, String path, String accessToken, JSONObject body) throws IOException;
+        Response request(String method, String path, String accessToken, JSONObject body,
+            Cancellation cancellation) throws IOException;
+    }
+
+    static final class Cancellation {
+        private final AtomicBoolean cancelled = new AtomicBoolean();
+        private final AtomicReference<HttpsURLConnection> connection = new AtomicReference<>();
+
+        void cancel(Executor executor) {
+            cancelled.set(true);
+            HttpsURLConnection attached = connection.getAndSet(null);
+            if (attached != null) executor.execute(attached::disconnect);
+        }
+
+        void check() {
+            if (cancelled.get()) throw new CancellationException();
+        }
+
+        void attach(HttpsURLConnection active) {
+            connection.set(active);
+            check();
+        }
+
+        void disconnect(HttpsURLConnection active) {
+            if (connection.compareAndSet(active, null)) active.disconnect();
+        }
     }
 
     record Response(int status, byte[] body) {
@@ -67,7 +96,8 @@ final class WebLedgerImport {
         this.transport = transport;
     }
 
-    JSONObject download(String email, String password) {
+    JSONObject download(String email, String password, Cancellation cancellation) {
+        cancellation.check();
         if (email.isEmpty() || email.length() > 320 || password.isEmpty() || password.length() > 1_024) {
             throw LedgerStore.invalid("请输入原网页版管理员邮箱和密码。");
         }
@@ -78,7 +108,7 @@ final class WebLedgerImport {
             JSONObject credentials = new JSONObject().put("email", email).put("password", password);
             Response reply;
             try {
-                reply = transport.request("POST", SIGN_IN, null, credentials);
+                reply = transport.request("POST", SIGN_IN, null, credentials, cancellation);
             } finally {
                 credentials.remove("password");
             }
@@ -95,21 +125,25 @@ final class WebLedgerImport {
             accessToken = token;
             String userId = LedgerBackup.requiredText(authentication.getJSONObject("user"), "id");
             if (!UUID.matcher(userId).matches()) throw LedgerStore.invalid("网页版返回的账号信息无效。");
-            requireAdmin(accessToken, userId);
-            JSONObject snapshot = stableSnapshot(accessToken, deadline);
-            requireAdmin(accessToken, userId);
+            requireAdmin(accessToken, userId, cancellation);
+            JSONObject snapshot = stableSnapshot(accessToken, deadline, cancellation);
+            requireAdmin(accessToken, userId, cancellation);
+            cancellation.check();
             if (snapshot.getJSONArray("ledgers").length() == 0) {
                 throw LedgerStore.invalid("网页版没有可导入的账本。");
             }
             return snapshot;
         } catch (IOException | SecurityException e) {
+            cancellation.check();
             throw LedgerStore.invalid("无法连接网页版，请检查网络后重试。");
         } catch (JSONException e) {
+            cancellation.check();
             throw LedgerStore.invalid("网页版返回的数据格式无效。");
         } finally {
             if (accessToken != null) {
                 try {
-                    transport.request("POST", SIGN_OUT, accessToken, null);
+                    // A cancelled read still logs out any session it already obtained.
+                    transport.request("POST", SIGN_OUT, accessToken, null, new Cancellation());
                 } catch (IOException | SecurityException ignored) {
                     // The short-lived token is discarded even when the logout request cannot be sent.
                 }
@@ -117,9 +151,12 @@ final class WebLedgerImport {
         }
     }
 
-    private void requireAdmin(String accessToken, String userId) throws IOException, JSONException {
+    private void requireAdmin(String accessToken, String userId, Cancellation cancellation)
+        throws IOException, JSONException {
+        cancellation.check();
         String path = "/rest/v1/admins?select=user_id&user_id=eq." + userId;
-        Response reply = transport.request("GET", path, accessToken, null);
+        Response reply = transport.request("GET", path, accessToken, null, cancellation);
+        cancellation.check();
         requireSuccess(reply);
         JSONArray admins = new JSONArray(reply.json());
         if (admins.length() != 1 || !userId.equalsIgnoreCase(admins.getJSONObject(0).getString("user_id"))) {
@@ -127,7 +164,8 @@ final class WebLedgerImport {
         }
     }
 
-    private JSONObject stableSnapshot(String accessToken, long deadline) throws IOException, JSONException {
+    private JSONObject stableSnapshot(String accessToken, long deadline, Cancellation cancellation)
+        throws IOException, JSONException {
         // The web project exposes separate tables. Compare two complete ordered reads
         // to detect changes while paging, then retry once before asking the user to retry.
         for (int attempt = 0; attempt < 2; attempt++) {
@@ -138,11 +176,11 @@ final class WebLedgerImport {
             try {
                 for (Table table : Table.values()) {
                     JSONArray rows = new JSONArray();
-                    bytesRemaining = scanTable(accessToken, table, rows, false, bytesRemaining, deadline);
+                    bytesRemaining = scanTable(accessToken, table, rows, false, bytesRemaining, deadline, cancellation);
                     snapshot.put(table.name, rows);
                 }
                 for (Table table : Table.values()) {
-                    scanTable(accessToken, table, snapshot.getJSONArray(table.name), true, 0, deadline);
+                    scanTable(accessToken, table, snapshot.getJSONArray(table.name), true, 0, deadline, cancellation);
                 }
                 return snapshot;
             } catch (SnapshotChanged ignored) {
@@ -153,10 +191,11 @@ final class WebLedgerImport {
     }
 
     private int scanTable(String accessToken, Table table, JSONArray rows, boolean verifying,
-        int bytesRemaining, long deadline) throws IOException, JSONException, SnapshotChanged {
+        int bytesRemaining, long deadline, Cancellation cancellation) throws IOException, JSONException, SnapshotChanged {
         long cursor = 0;
         int rowIndex = 0;
         while (true) {
+            cancellation.check();
             if (SystemClock.elapsedRealtime() >= deadline) {
                 throw LedgerStore.invalid("读取网页版数据超时，请检查网络后重试。");
             }
@@ -166,7 +205,8 @@ final class WebLedgerImport {
                 .appendQueryParameter("order", "id.asc")
                 .appendQueryParameter("limit", String.valueOf(PAGE_SIZE));
             if (cursor > 0) query.appendQueryParameter("id", "gt." + cursor);
-            Response reply = transport.request("GET", query.build().toString(), accessToken, null);
+            Response reply = transport.request("GET", query.build().toString(), accessToken, null, cancellation);
+            cancellation.check();
             requireSuccess(reply);
             JSONArray page = new JSONArray(reply.json());
             if (page.length() == 0) {
@@ -213,11 +253,12 @@ final class WebLedgerImport {
         throw LedgerStore.invalid("网页版服务未能完成请求，请稍后重试。");
     }
 
-    private static Response httpsRequest(String method, String path, String accessToken, JSONObject body)
-        throws IOException {
+    private static Response httpsRequest(String method, String path, String accessToken, JSONObject body,
+        Cancellation cancellation) throws IOException {
         HttpsURLConnection connection = (HttpsURLConnection) new URL(SOURCE + path).openConnection();
         int timeout = path.equals(SIGN_OUT) ? 4_000 : 12_000;
         try {
+            cancellation.attach(connection);
             connection.setConnectTimeout(timeout);
             connection.setReadTimeout(timeout);
             connection.setInstanceFollowRedirects(false);
@@ -238,19 +279,21 @@ final class WebLedgerImport {
                     Arrays.fill(payload, (byte) 0);
                 }
             }
+            cancellation.check();
             int status = connection.getResponseCode();
             return new Response(status, status >= 200 && status < 300 && !path.equals(SIGN_OUT)
-                ? responseBytes(connection) : new byte[0]);
+                ? responseBytes(connection, cancellation) : new byte[0]);
         } finally {
-            connection.disconnect();
+            cancellation.disconnect(connection);
         }
     }
 
-    private static byte[] responseBytes(HttpsURLConnection connection) throws IOException {
+    private static byte[] responseBytes(HttpsURLConnection connection, Cancellation cancellation) throws IOException {
         try (InputStream input = connection.getInputStream();
             ByteArrayOutputStream output = new ByteArrayOutputStream()) {
             byte[] buffer = new byte[8_192];
             for (int count; (count = input.read(buffer)) != -1;) {
+                cancellation.check();
                 if (output.size() + count > MAX_RESPONSE_BYTES) {
                     throw LedgerStore.invalid("网页版返回的数据超过单次读取上限。");
                 }

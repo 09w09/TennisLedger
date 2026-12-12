@@ -22,6 +22,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.OutputStreamWriter;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import org.json.JSONException;
@@ -32,11 +33,26 @@ public final class TennisLedgerPlugin extends Plugin {
     private static final String TAG = "TennisLedger";
     private static final long WEB_IMPORT_PREVIEW_LIFETIME_MS = 15 * 60 * 1_000;
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final ExecutorService webReader = Executors.newCachedThreadPool();
     private final WebLedgerImport webImport = new WebLedgerImport();
+    private final Object webImportLock = new Object();
     private LedgerStore store;
-    private JSONObject preparedWebImport;
-    private long webImportExpiresAt;
+    private WebImportRequest webImportRequest;
     private boolean pickerOpen;
+
+    // Mutable request state is guarded by webImportLock.
+    private static final class WebImportRequest {
+        final long id;
+        final WebLedgerImport.Cancellation cancellation = new WebLedgerImport.Cancellation();
+        PluginCall prepareCall;
+        JSONObject snapshot;
+        long expiresAt;
+
+        WebImportRequest(long id, PluginCall prepareCall) {
+            this.id = id;
+            this.prepareCall = prepareCall;
+        }
+    }
 
     @Override
     public void load() {
@@ -45,10 +61,11 @@ public final class TennisLedgerPlugin extends Plugin {
 
     @Override
     protected void handleOnDestroy() {
-        worker.execute(() -> {
-            preparedWebImport = null;
-            store.close();
-        });
+        synchronized (webImportLock) {
+            cancelWebImportLocked();
+            webReader.shutdown();
+        }
+        worker.execute(() -> store.close());
         worker.shutdown();
     }
 
@@ -152,49 +169,111 @@ public final class TennisLedgerPlugin extends Plugin {
     public void prepareWebImport(PluginCall call) {
         Object emailValue = call.getData().remove("email");
         Object passwordValue = call.getData().remove("password");
-        run(call, () -> {
-            preparedWebImport = null;
+        try {
+            long requestId = id(call, "requestId");
             if (!(emailValue instanceof String email) || !(passwordValue instanceof String password)) {
                 throw LedgerStore.invalid("请输入原网页版管理员邮箱和密码。");
             }
-            JSONObject snapshot = webImport.download(email.trim(), password);
-            JSObject counts = new JSObject()
-                .put("ledgers", snapshot.getJSONArray("ledgers").length())
-                .put("members", snapshot.getJSONArray("members").length())
-                .put("transactions", snapshot.getJSONArray("transactions").length());
-            preparedWebImport = snapshot;
-            webImportExpiresAt = SystemClock.elapsedRealtime() + WEB_IMPORT_PREVIEW_LIFETIME_MS;
-            return counts;
-        });
+            synchronized (webImportLock) {
+                if (webReader.isShutdown()) {
+                    call.resolve(new JSObject().put("cancelled", true));
+                    return;
+                }
+                cancelWebImportLocked();
+                WebImportRequest request = new WebImportRequest(requestId, call);
+                webImportRequest = request;
+                webReader.execute(() -> readWebImport(request, email.trim(), password));
+            }
+        } catch (IllegalArgumentException e) {
+            call.reject(e.getMessage());
+        }
+    }
+
+    private void readWebImport(WebImportRequest request, String email, String password) {
+        try {
+            JSONObject snapshot = webImport.download(email, password, request.cancellation);
+            JSObject counts = importResult(LedgerStore.importCounts(snapshot));
+            finishWebImportRead(request, snapshot, counts, null);
+        } catch (CancellationException e) {
+            finishWebImportRead(request, null, null, null);
+        } catch (IllegalArgumentException e) {
+            finishWebImportRead(request, null, null, e.getMessage());
+        } catch (RuntimeException | JSONException e) {
+            finishWebImportRead(request, null, null, "读取网页版账本失败，请重试。");
+        }
+    }
+
+    private void finishWebImportRead(WebImportRequest request, JSONObject snapshot, JSObject counts,
+        String errorMessage) {
+        PluginCall prepareCall;
+        synchronized (webImportLock) {
+            if (webImportRequest != request) return;
+            prepareCall = request.prepareCall;
+            request.prepareCall = null;
+            if (snapshot == null) {
+                webImportRequest = null;
+            } else {
+                request.snapshot = snapshot;
+                request.expiresAt = SystemClock.elapsedRealtime() + WEB_IMPORT_PREVIEW_LIFETIME_MS;
+            }
+        }
+        if (errorMessage != null) {
+            prepareCall.reject(errorMessage);
+        } else if (snapshot == null) {
+            prepareCall.resolve(new JSObject().put("cancelled", true));
+        } else {
+            prepareCall.resolve(counts);
+        }
+    }
+
+    private void cancelWebImportLocked() {
+        WebImportRequest request = webImportRequest;
+        webImportRequest = null;
+        if (request == null) return;
+        request.cancellation.cancel(webReader);
+        if (request.prepareCall != null) {
+            request.prepareCall.resolve(new JSObject().put("cancelled", true));
+            request.prepareCall = null;
+        }
     }
 
     @PluginMethod
     public void applyWebImport(PluginCall call) {
         run(call, () -> {
-            JSONObject snapshot = preparedWebImport;
-            preparedWebImport = null;
-            if (snapshot == null || SystemClock.elapsedRealtime() >= webImportExpiresAt) {
-                throw LedgerStore.invalid("网页版导入预览已失效，请重新登录。");
+            long requestId = id(call, "requestId");
+            JSONObject snapshot;
+            synchronized (webImportLock) {
+                WebImportRequest request = webImportRequest;
+                if (request == null || request.id != requestId || request.snapshot == null) {
+                    throw LedgerStore.invalid("网页版导入预览已失效，请重新登录。");
+                }
+                webImportRequest = null;
+                if (SystemClock.elapsedRealtime() >= request.expiresAt) {
+                    throw LedgerStore.invalid("网页版导入预览已失效，请重新登录。");
+                }
+                snapshot = request.snapshot;
             }
-            JSONObject counts;
             try {
-                counts = store.restore(snapshot);
+                return importResult(store.restore(snapshot));
             } catch (JSONException | SQLiteConstraintException e) {
                 throw LedgerStore.invalid("网页版账目缺失、重复或不一致，当前账本未改变。");
             }
-            return new JSObject()
-                .put("ledgers", counts.getInt("ledgers"))
-                .put("members", counts.getInt("members"))
-                .put("transactions", counts.getInt("transactions"));
         });
     }
 
     @PluginMethod
     public void discardWebImport(PluginCall call) {
-        run(call, () -> {
-            preparedWebImport = null;
-            return new JSObject();
-        });
+        try {
+            long requestId = id(call, "requestId");
+            boolean cancelled;
+            synchronized (webImportLock) {
+                cancelled = webImportRequest != null && webImportRequest.id == requestId;
+                if (cancelled) cancelWebImportLocked();
+            }
+            call.resolve(new JSObject().put("cancelled", cancelled));
+        } catch (IllegalArgumentException e) {
+            call.reject(e.getMessage());
+        }
     }
 
     @PluginMethod
@@ -235,17 +314,21 @@ public final class TennisLedgerPlugin extends Plugin {
             } catch (IOException | JSONException | NumberFormatException e) {
                 throw LedgerStore.invalid("无法读取备份。请选择有效的 UTF-8 JSON 备份文件。");
             }
-            JSONObject counts;
             try {
-                counts = store.restore(backup);
+                return importResult(store.restore(backup)).put("cancelled", false);
             } catch (JSONException | SQLiteConstraintException e) {
                 throw LedgerStore.invalid("备份数据缺失、重复或不一致，当前账本未改变。");
             }
-            return new JSObject().put("cancelled", false)
-                .put("ledgers", counts.getInt("ledgers"))
-                .put("members", counts.getInt("members"))
-                .put("transactions", counts.getInt("transactions"));
         });
+    }
+
+    private static JSObject importResult(JSONObject counts) throws JSONException {
+        return new JSObject()
+            .put("ledgers", counts.getInt("ledgers"))
+            .put("activeLedgers", counts.getInt("activeLedgers"))
+            .put("deletedLedgers", counts.getInt("deletedLedgers"))
+            .put("members", counts.getInt("members"))
+            .put("transactions", counts.getInt("transactions"));
     }
 
     @ActivityCallback

@@ -54,6 +54,10 @@
           </form>
         </div>
 
+        <div id="ledger-list-status" class="ledger-list-status empty-inline hidden">
+          <p id="ledger-list-message" role="status"></p>
+          <button id="ledger-list-retry-button" class="ghost hidden" type="button">重试</button>
+        </div>
         <div id="ledger-list" class="ledger-grid"></div>
         <div id="ledger-empty" class="empty-card hidden">
           <h3>还没有账本</h3>
@@ -267,7 +271,7 @@
 
       <label>
         <span>请输入完整账本名称以确认</span>
-        <input id="delete-confirm-name" autocomplete="off" required>
+        <textarea id="delete-confirm-name" rows="2" autocomplete="off" autocapitalize="none" spellcheck="false" required></textarea>
       </label>
 
       <p id="delete-error" class="form-error hidden" role="alert"></p>
@@ -312,7 +316,7 @@
 
       <label>
         <span>请输入完整用户姓名以确认</span>
-        <input id="delete-member-confirm-name" autocomplete="off" disabled required placeholder="请先选择用户">
+        <textarea id="delete-member-confirm-name" rows="2" autocomplete="off" autocapitalize="none" spellcheck="false" disabled required placeholder="请先选择用户"></textarea>
       </label>
 
       <p id="delete-member-error" class="form-error hidden" role="alert"></p>
@@ -322,6 +326,16 @@
         <button id="delete-member-submit-button" class="danger" type="submit" disabled>确认删除用户</button>
       </div>
     </form>
+  </dialog>
+
+  <dialog id="transaction-note-dialog" aria-labelledby="transaction-note-title">
+    <div class="dialog-card">
+      <div class="dialog-heading">
+        <h2 id="transaction-note-title">流水备注</h2>
+        <button id="transaction-note-close-button" class="icon-button" type="button" aria-label="关闭">×</button>
+      </div>
+      <p id="transaction-note-text"></p>
+    </div>
   </dialog>
 
   <dialog id="data-dialog" aria-labelledby="data-title">

@@ -23,6 +23,10 @@ final class LedgerStore extends SQLiteOpenHelper {
     static final long MAX_ID = 9_007_199_254_740_991L;
     static final int MAX_PAGE_SIZE = 201;
 
+    private static final int DATABASE_VERSION = 2;
+    // Keep imported IDs with room for future writes below JavaScript's integer limit.
+    private static final long ID_COMPACTION_THRESHOLD = MAX_ID - 1_000_000;
+
     private static final String LEDGER_COLUMNS = "id,name,created_at,deleted_at";
     private static final String MEMBER_COLUMNS = "id,ledger_id,name,balance_cents,created_at";
     private static final String TRANSACTION_COLUMNS =
@@ -33,7 +37,7 @@ final class LedgerStore extends SQLiteOpenHelper {
     }
 
     LedgerStore(Context context, String databaseName) {
-        super(context, databaseName, null, 1);
+        super(context, databaseName, null, DATABASE_VERSION);
     }
 
     @Override
@@ -69,6 +73,10 @@ final class LedgerStore extends SQLiteOpenHelper {
 
     @Override
     public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
+        if (oldVersion == 1 && newVersion == 2) {
+            repairIdSpace(db);
+            return;
+        }
         throw new SQLiteException("不支持的账本数据库升级。");
     }
 
@@ -220,18 +228,29 @@ final class LedgerStore extends SQLiteOpenHelper {
         JSONArray members = snapshot.getJSONArray("members");
         JSONArray transactions = snapshot.getJSONArray("transactions");
         return inTransaction(db -> {
-            db.delete("transactions", null, null);
-            db.delete("members", null, null);
-            db.delete("ledgers", null, null);
+            deleteAllRows(db);
+            db.execSQL("DELETE FROM sqlite_sequence WHERE name IN ('ledgers','members','transactions')");
             restoreLedgers(db, ledgers, legacy);
             restoreMembers(db, members, legacy);
             restoreTransactions(db, transactions, legacy);
             checkRestoredBalances(db);
-            return new JSONObject()
-                .put("ledgers", ledgers.length())
-                .put("members", members.length())
-                .put("transactions", transactions.length());
+            repairIdSpace(db);
+            return importCounts(snapshot);
         });
+    }
+
+    static JSONObject importCounts(JSONObject snapshot) throws JSONException {
+        JSONArray ledgers = snapshot.getJSONArray("ledgers");
+        int deletedLedgers = 0;
+        for (int i = 0; i < ledgers.length(); i++) {
+            if (ledgers.getJSONObject(i).get("deleted_at") != JSONObject.NULL) deletedLedgers++;
+        }
+        return new JSONObject()
+            .put("ledgers", ledgers.length())
+            .put("activeLedgers", ledgers.length() - deletedLedgers)
+            .put("deletedLedgers", deletedLedgers)
+            .put("members", snapshot.getJSONArray("members").length())
+            .put("transactions", snapshot.getJSONArray("transactions").length());
     }
 
     void writeTransactionsCsv(long ledgerId, Writer out) throws IOException, JSONException {
@@ -272,6 +291,84 @@ final class LedgerStore extends SQLiteOpenHelper {
     private static String centsColumn(String name, long minimum) {
         return " " + name + " INTEGER NOT NULL CHECK (typeof(" + name + ") = 'integer' AND "
             + name + " BETWEEN " + minimum + " AND " + MAX_CENTS + ")";
+    }
+
+    private static void deleteAllRows(SQLiteDatabase db) {
+        db.delete("transactions", null, null);
+        db.delete("members", null, null);
+        db.delete("ledgers", null, null);
+    }
+
+    private static void repairIdSpace(SQLiteDatabase db) {
+        boolean compactLedgers = hasHighIds(db, "ledgers");
+        boolean compactMembers = hasHighIds(db, "members");
+        boolean compactTransactions = hasHighIds(db, "transactions");
+        if (compactLedgers || compactMembers || compactTransactions) {
+            compactIds(db, compactLedgers, compactMembers, compactTransactions);
+        }
+
+        // Version 1 could retain a high-water mark even after restoring a lower-ID backup.
+        for (String table : new String[]{"ledgers", "members", "transactions"}) {
+            db.execSQL("UPDATE sqlite_sequence SET seq = (SELECT coalesce(max(id),0) FROM " + table + ")"
+                + " WHERE name = ? AND seq >= ?", new Object[]{table, ID_COMPACTION_THRESHOLD});
+        }
+    }
+
+    private static boolean hasHighIds(SQLiteDatabase db, String table) {
+        try (Cursor cursor = db.rawQuery("SELECT id FROM " + table + " WHERE id >= ? LIMIT 1",
+            args(ID_COMPACTION_THRESHOLD))) {
+            return cursor.moveToFirst();
+        }
+    }
+
+    private static void createIdMap(SQLiteDatabase db, String table, boolean compact) {
+        String map = "repair_" + table + "_ids";
+        db.execSQL("CREATE TEMP TABLE " + map + " (new_id INTEGER PRIMARY KEY,old_id INTEGER NOT NULL UNIQUE)");
+        if (compact) {
+            db.execSQL("INSERT INTO " + map + " (old_id) SELECT id FROM " + table + " ORDER BY id");
+        } else {
+            db.execSQL("INSERT INTO " + map + " (new_id,old_id) SELECT id,id FROM " + table);
+        }
+    }
+
+    private static void compactIds(SQLiteDatabase db, boolean ledgers, boolean members, boolean transactions) {
+        createIdMap(db, "ledgers", ledgers);
+        createIdMap(db, "members", members);
+        createIdMap(db, "transactions", transactions);
+        db.execSQL("""
+            CREATE TEMP TABLE repair_ledgers AS
+            SELECT ids.new_id AS id,ledger.name,ledger.name_key,ledger.created_at,ledger.deleted_at
+            FROM ledgers AS ledger JOIN repair_ledgers_ids AS ids ON ids.old_id = ledger.id
+            """);
+        db.execSQL("""
+            CREATE TEMP TABLE repair_members AS
+            SELECT ids.new_id AS id,ledgers.new_id AS ledger_id,member.name,member.balance_cents,member.created_at
+            FROM members AS member
+            JOIN repair_members_ids AS ids ON ids.old_id = member.id
+            JOIN repair_ledgers_ids AS ledgers ON ledgers.old_id = member.ledger_id
+            """);
+        db.execSQL("""
+            CREATE TEMP TABLE repair_transactions AS
+            SELECT ids.new_id AS id,ledgers.new_id AS ledger_id,members.new_id AS member_id,
+                   entry.member_name,entry.amount_cents,entry.balance_before_cents,
+                   entry.balance_after_cents,entry.note,entry.created_at
+            FROM transactions AS entry
+            JOIN repair_transactions_ids AS ids ON ids.old_id = entry.id
+            JOIN repair_ledgers_ids AS ledgers ON ledgers.old_id = entry.ledger_id
+            LEFT JOIN repair_members_ids AS members ON members.old_id = entry.member_id
+            """);
+
+        deleteAllRows(db);
+        copyCompactedRows(db, "ledgers", LEDGER_COLUMNS + ",name_key");
+        copyCompactedRows(db, "members", MEMBER_COLUMNS);
+        copyCompactedRows(db, "transactions", TRANSACTION_COLUMNS);
+    }
+
+    private static void copyCompactedRows(SQLiteDatabase db, String table, String columns) {
+        String copy = "repair_" + table;
+        db.execSQL("INSERT INTO " + table + " (" + columns + ") SELECT " + columns + " FROM " + copy);
+        db.execSQL("DROP TABLE " + copy);
+        db.execSQL("DROP TABLE " + copy + "_ids");
     }
 
     @FunctionalInterface

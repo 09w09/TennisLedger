@@ -16,6 +16,8 @@
     detailMutationPending: false,
     createPending: false,
     dataPending: false,
+    webImportRequestId: null,
+    nextWebImportRequestId: Date.now(),
     pendingMember: null,
     deletingMember: null,
     ledgerListRequestId: 0,
@@ -158,40 +160,62 @@
     return el;
   }
 
+  function createLedgerCard(ledger) {
+    const card = document.createElement("article");
+    card.className = "ledger-card";
+    card.dataset.ledgerId = ledger.id;
+
+    const title = createTextElement("h3", "", ledger.name);
+    const meta = createTextElement("div", "ledger-card-meta", `创建于 ${formatDate(ledger.created_at)}`);
+    const openButton = createTextElement("button", "primary", "进入账本");
+    openButton.type = "button";
+    openButton.addEventListener("click", () => openLedger(ledger));
+    const actions = document.createElement("div");
+    actions.className = "ledger-card-actions";
+    actions.append(openButton);
+
+    const textGroup = document.createElement("div");
+    textGroup.append(title, meta);
+    card.append(textGroup, actions);
+    return card;
+  }
+
   function renderLedgers(ledgers) {
     const list = $("ledger-list");
     list.replaceChildren();
     $("ledger-empty").classList.toggle("hidden", ledgers.length !== 0);
-
-    ledgers.forEach((ledger) => {
-      const card = document.createElement("article");
-      card.className = "ledger-card";
-
-      const title = createTextElement("h3", "", ledger.name);
-      const meta = createTextElement("div", "ledger-card-meta", `创建于 ${formatDate(ledger.created_at)}`);
-      const openButton = createTextElement("button", "primary", "进入账本");
-      openButton.type = "button";
-      openButton.addEventListener("click", () => openLedger(ledger));
-      const actions = document.createElement("div");
-      actions.className = "ledger-card-actions";
-      actions.append(openButton);
-
-      const textGroup = document.createElement("div");
-      textGroup.append(title, meta);
-      card.append(textGroup, actions);
-      list.append(card);
-    });
+    $("ledger-empty-description").textContent = "在上方输入名称并创建第一个账本。";
+    ledgers.forEach((ledger) => list.append(createLedgerCard(ledger)));
   }
 
-  async function refreshLedgerList() {
+  function setLedgerListStatus(message = "", error = false) {
+    const status = $("ledger-list-status");
+    $("ledger-list-message").textContent = message;
+    $("ledger-list-retry-button").classList.toggle("hidden", !error);
+    status.classList.toggle("error", error);
+    status.classList.toggle("hidden", !message);
+  }
+
+  async function refreshLedgerList({ clear = false } = {}) {
     const requestId = ++state.ledgerListRequestId;
-    const { ledgers } = await store.listLedgers();
-    if (requestId !== state.ledgerListRequestId) return false;
-    renderLedgers(ledgers);
-    return true;
+    if (clear) $("ledger-list").replaceChildren();
+    $("ledger-empty").classList.add("hidden");
+    setLedgerListStatus("正在加载账本…");
+
+    try {
+      const { ledgers } = await store.listLedgers();
+      if (requestId !== state.ledgerListRequestId) return null;
+      renderLedgers(ledgers);
+      setLedgerListStatus();
+      return true;
+    } catch (error) {
+      if (requestId !== state.ledgerListRequestId) return null;
+      setLedgerListStatus(`账本列表加载失败。${normalizeError(error)}`, true);
+      return false;
+    }
   }
 
-  async function showLedgerList({ force = false } = {}) {
+  async function showLedgerList({ force = false, clear = false } = {}) {
     if (state.detailMutationPending && !force) return null;
     state.detailRequestId += 1;
     state.currentLedger = null;
@@ -201,15 +225,7 @@
     state.detailReady = false;
     $("page-title").textContent = "账本管理";
     showLedgerView("list");
-    $("ledger-list").replaceChildren();
-    $("ledger-empty").classList.add("hidden");
-
-    try {
-      return await refreshLedgerList();
-    } catch (error) {
-      showToast(normalizeError(error), "error");
-      return false;
-    }
+    return refreshLedgerList({ clear });
   }
 
   async function handleCreateLedger(event) {
@@ -227,12 +243,8 @@
     try {
       await store.createLedger({ name });
       $("ledger-name").value = "";
-      try {
-        await refreshLedgerList();
-        showToast("账本已创建。", "success");
-      } catch (refreshError) {
-        showToast(`账本已创建，但列表刷新失败，请勿重复提交：${normalizeError(refreshError)}`, "error");
-      }
+      const refreshed = await refreshLedgerList();
+      showToast(refreshed ? "账本已创建。" : "账本已创建，请重试加载账本列表。", refreshed ? "success" : "error");
     } catch (error) {
       showToast(normalizeError(error), "error");
     } finally {
@@ -304,6 +316,8 @@
       if (state.currentLedger?.id === ledgerId) {
         const savedName = ledger.name;
         state.currentLedger.name = savedName;
+        const card = $("ledger-list").querySelector(`[data-ledger-id="${ledgerId}"]`);
+        if (card) card.replaceWith(createLedgerCard(state.currentLedger));
         $("page-title").textContent = savedName;
         $("ledger-title").textContent = savedName;
         $("rename-ledger-dialog").close();
@@ -351,6 +365,7 @@
       row.className = "member-row";
 
       const nameWrap = document.createElement("div");
+      nameWrap.className = "member-identity";
       const rank = createTextElement("span", "member-rank", String(index + 1).padStart(2, "0"));
       const name = createTextElement("span", "member-name", member.name);
       nameWrap.append(rank, name);
@@ -363,6 +378,11 @@
       row.append(nameWrap, balance, adjustButton);
       list.append(row);
     });
+  }
+
+  function openTransactionNote(note) {
+    $("transaction-note-text").textContent = note;
+    $("transaction-note-dialog").showModal();
   }
 
   function renderTransactions() {
@@ -379,18 +399,25 @@
         tx.member_name,
         formatSignedAmount(amount),
         formatMoney(tx.balance_before_cents, false),
-        formatMoney(tx.balance_after_cents, false),
-        tx.note || "—"
+        formatMoney(tx.balance_after_cents, false)
       ];
 
       values.forEach((value, index) => {
         const cell = document.createElement("td");
         cell.textContent = value;
         if (index === 2) cell.className = amount >= 0 ? "amount-positive" : "amount-negative";
-        if (index === 5) cell.classList.add("note-cell");
         row.append(cell);
       });
 
+      const noteCell = createTextElement("td", "note-cell", tx.note ? "" : "—");
+      if (tx.note) {
+        const noteButton = createTextElement("button", "transaction-note-button", tx.note);
+        noteButton.type = "button";
+        noteButton.setAttribute("aria-label", "查看完整备注");
+        noteButton.addEventListener("click", () => openTransactionNote(tx.note));
+        noteCell.append(noteButton);
+      }
+      row.append(noteCell);
       tbody.append(row);
     });
   }
@@ -655,6 +682,10 @@
     return state.members.find((member) => String(member.id) === memberId) || null;
   }
 
+  function confirmationText(name) {
+    return name.replace(/\r\n?/g, "\n");
+  }
+
   function updateDeleteMemberConfirmation() {
     const member = getSelectedDeleteMember();
     const confirmInput = $("delete-member-confirm-name");
@@ -662,9 +693,9 @@
     $("delete-member-name").textContent = member?.name || "—";
     $("delete-member-balance").textContent = member ? formatMoney(member.balance_cents) : "—";
     confirmInput.disabled = !member || state.detailMutationPending;
-    confirmInput.placeholder = member?.name || "请先选择用户";
+    confirmInput.placeholder = member ? confirmationText(member.name) : "请先选择用户";
     $("delete-member-submit-button").disabled =
-      !member || confirmInput.value !== member.name || state.detailMutationPending;
+      !member || confirmInput.value !== confirmationText(member.name) || state.detailMutationPending;
   }
 
   function handleDeleteMemberSelection() {
@@ -718,7 +749,7 @@
     if (!member || !state.currentLedger || !state.detailReady || state.detailMutationPending) return;
     const ledgerId = state.currentLedger.id;
     const confirmName = $("delete-member-confirm-name").value;
-    if (member.ledger_id !== ledgerId || confirmName !== member.name) {
+    if (member.ledger_id !== ledgerId || confirmName !== confirmationText(member.name)) {
       setDeleteMemberError("请输入完整且完全一致的用户姓名。");
       updateDeleteMemberConfirmation();
       return;
@@ -733,7 +764,7 @@
     $("delete-member-cancel-button").disabled = true;
     setDeleteMemberError();
     try {
-      await store.deleteMember({ ledgerId, memberId: member.id, name: confirmName });
+      await store.deleteMember({ ledgerId, memberId: member.id, name: member.name });
 
       if (state.currentLedger?.id === ledgerId) {
         state.deletingMember = null;
@@ -762,7 +793,7 @@
 
   function updateDeleteConfirmation() {
     const matches = Boolean(
-      state.currentLedger && $("delete-confirm-name").value === state.currentLedger.name
+      state.currentLedger && $("delete-confirm-name").value === confirmationText(state.currentLedger.name)
     );
     $("delete-submit-button").disabled = !matches || state.detailMutationPending;
   }
@@ -771,7 +802,7 @@
     if (!state.currentLedger || !state.detailReady || state.detailMutationPending) return;
     $("delete-ledger-name").textContent = state.currentLedger.name;
     $("delete-confirm-name").value = "";
-    $("delete-confirm-name").placeholder = state.currentLedger.name;
+    $("delete-confirm-name").placeholder = confirmationText(state.currentLedger.name);
     setFormError("delete-error");
     updateDeleteConfirmation();
     $("delete-dialog").showModal();
@@ -788,7 +819,7 @@
     if (!state.currentLedger || !state.detailReady || state.detailMutationPending) return;
     const ledgerId = state.currentLedger.id;
     const name = state.currentLedger.name;
-    if ($("delete-confirm-name").value !== name) {
+    if ($("delete-confirm-name").value !== confirmationText(name)) {
       setFormError("delete-error", "请输入完整且完全一致的账本名称。");
       updateDeleteConfirmation();
       return;
@@ -806,10 +837,11 @@
 
       if (state.currentLedger?.id === ledgerId) {
         $("delete-dialog").close();
+        $("ledger-list").querySelector(`[data-ledger-id="${ledgerId}"]`)?.remove();
         const refreshed = await showLedgerList({ force: true });
-        showToast(refreshed ? "账本已删除。" : "账本已删除，但列表刷新失败，请重新打开应用。", refreshed ? "success" : "error");
+        showToast(refreshed ? "账本已删除。" : "账本已删除，请重试加载账本列表。", refreshed ? "success" : "error");
       } else if (!state.currentLedger) {
-        await refreshLedgerList();
+        await refreshLedgerList({ clear: true });
       }
     } catch (error) {
       setFormError("delete-error", normalizeError(error));
@@ -899,19 +931,18 @@
   }
 
   function formatImportCounts(result) {
-    return `${result.ledgers} 个账本、${result.members} 位用户、${result.transactions} 条流水`;
+    return `${result.activeLedgers} 个可用账本、${result.deletedLedgers} 个已删除账本、${result.members} 位用户、${result.transactions} 条流水`;
   }
 
   async function finishImport(dialog, result, message) {
     $("ledger-name").value = "";
-    const refreshed = await showLedgerList({ force: true });
+    const refreshed = await showLedgerList({ force: true, clear: true });
     dialog.close();
-    showToast(
-      refreshed
-        ? `${message}，共 ${formatImportCounts(result)}。`
-        : `${message}，但列表刷新失败，请重新打开应用。`,
-      refreshed ? "success" : "error"
-    );
+    if (refreshed && result.activeLedgers === 0 && result.deletedLedgers > 0) {
+      $("ledger-empty-description").textContent = `已恢复 ${result.deletedLedgers} 个已删除账本，列表只显示可用账本。`;
+    }
+    const completed = `${message}，共 ${formatImportCounts(result)}。`;
+    showToast(refreshed ? completed : `${completed} 请重试加载账本列表。`, refreshed ? "success" : "error");
   }
 
   async function handleBackupImport(event) {
@@ -929,8 +960,15 @@
 
   function resetWebImportDialog() {
     $("web-import-form").reset();
+    setWebImportReading(false);
     setDataStatus($("web-import-status"));
     showWebImportPreview(null);
+  }
+
+  function setWebImportReading(reading) {
+    $("web-import-email").disabled = reading;
+    $("web-import-password").disabled = reading;
+    setButtonBusy($("web-import-read-button"), reading, "正在读取网页版账本…");
   }
 
   function openWebImportDialog() {
@@ -940,43 +978,57 @@
     $("web-import-email").focus();
   }
 
-  async function closeWebImportDialog() {
+  function closeWebImportDialog() {
     if (state.dataPending) return;
-    if (!$("web-import-preview").classList.contains("hidden")) {
-      await runDataOperation($("web-import-preview-cancel-button"), "正在取消…", () => store.discardWebImport());
-    }
+    const requestId = state.webImportRequestId;
+    state.webImportRequestId = null;
     resetWebImportDialog();
     $("web-import-dialog").close();
+    if (requestId !== null) void store.discardWebImport({ requestId }).catch(() => {});
   }
 
   async function handlePrepareWebImport(event) {
     event.preventDefault();
-    if (state.dataPending) return;
+    if (state.dataPending || state.webImportRequestId !== null) return;
     const email = $("web-import-email").value.trim();
     const passwordInput = $("web-import-password");
     const password = passwordInput.value;
     passwordInput.value = "";
+    const requestId = ++state.nextWebImportRequestId;
+    state.webImportRequestId = requestId;
+    setDataStatus($("web-import-status"));
+    setWebImportReading(true);
 
-    await runDataOperation($("web-import-read-button"), "正在读取网页版账本…", async () => {
-      const result = await store.prepareWebImport({ email, password });
-      $("web-import-form").reset();
-      showWebImportPreview(result);
-    });
-    if ($("web-import-preview").classList.contains("hidden")) {
-      passwordInput.focus();
-    } else {
-      $("web-import-preview-counts").focus();
+    let result;
+    try {
+      result = await store.prepareWebImport({ email, password, requestId });
+    } catch (error) {
+      if (state.webImportRequestId !== requestId) return;
+      setDataStatus($("web-import-status"), normalizeError(error), true);
     }
+    if (state.webImportRequestId !== requestId) return;
+    setWebImportReading(false);
+    if (!result || result.cancelled) {
+      state.webImportRequestId = null;
+      passwordInput.focus();
+      return;
+    }
+    $("web-import-form").reset();
+    showWebImportPreview(result);
+    $("web-import-preview-counts").focus();
   }
 
   async function handleApplyWebImport(event) {
-    if ($("web-import-preview").classList.contains("hidden")) return;
+    const requestId = state.webImportRequestId;
+    if (requestId === null || $("web-import-preview").classList.contains("hidden")) return;
     await runDataOperation(event.currentTarget, "正在导入账本…", async () => {
       try {
-        const result = await store.applyWebImport();
+        const result = await store.applyWebImport({ requestId });
+        state.webImportRequestId = null;
         resetWebImportDialog();
         await finishImport($("web-import-dialog"), result, "网页版账本已导入");
       } catch (error) {
+        state.webImportRequestId = null;
         showWebImportPreview(null);
         throw error;
       }
@@ -1012,13 +1064,14 @@
     const retry = $("startup-retry-button");
     retry.classList.add("hidden");
     status.textContent = "正在打开本地账本…";
-    try {
-      if (!store) throw new Error("请在 TennisLedger Android 应用中打开本地账本。");
-      await refreshLedgerList();
+    if (!store) {
+      status.textContent = "无法打开本地账本。请在 TennisLedger Android 应用中打开本地账本。";
+      retry.classList.remove("hidden");
+    } else if (await refreshLedgerList()) {
       views.app.classList.remove("hidden");
       $("startup-view").classList.add("hidden");
-    } catch (error) {
-      status.textContent = `无法打开本地账本。 ${normalizeError(error)}`;
+    } else {
+      status.textContent = $("ledger-list-message").textContent;
       retry.classList.remove("hidden");
     }
   }
@@ -1026,6 +1079,8 @@
   function bindEvents() {
     document.addEventListener("tennisledger-native-back", handleNativeBack);
     $("startup-retry-button").addEventListener("click", openDatabase);
+    $("ledger-list-retry-button").addEventListener("click", () => refreshLedgerList());
+    $("transaction-note-close-button").addEventListener("click", () => $("transaction-note-dialog").close());
     $("data-menu-button").addEventListener("click", openDataDialog);
     $("data-close-button").addEventListener("click", () => $("data-dialog").close());
     $("data-dialog").addEventListener("cancel", (event) => {
