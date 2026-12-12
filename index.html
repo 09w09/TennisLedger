@@ -352,7 +352,7 @@
         </div>
         <div class="data-option">
           <button id="backup-import-button" class="ghost" type="button">导入备份（JSON）</button>
-          <p class="muted small">从文件恢复账本数据。</p>
+          <p class="muted small">从文件添加账本。</p>
         </div>
         <div id="transactions-export-option" class="data-option hidden">
           <button id="transactions-export-button" class="ghost" type="button">导出当前账本流水（CSV）</button>
@@ -361,10 +361,10 @@
       </div>
 
       <div id="backup-import-confirmation" class="data-options hidden">
-        <p class="delete-warning">导入成功后，备份中的数据将替换设备上的全部账本。若需要保留现有数据，请先保存备份。</p>
+        <p class="muted">导入会保留本机账本，并添加备份中的账本。若有账本与本机账本同名（包括已删除的账本），整批导入会失败。</p>
         <div class="dialog-actions">
           <button id="backup-import-cancel-button" class="ghost" type="button">返回</button>
-          <button id="backup-import-confirm-button" class="danger" type="button">选择文件并恢复</button>
+          <button id="backup-import-confirm-button" class="primary" type="button">选择文件并导入</button>
         </div>
       </div>
       <p id="data-status" class="data-status hidden" role="status"></p>
@@ -396,10 +396,10 @@
 
       <section id="web-import-preview" class="data-options hidden">
         <p id="web-import-preview-counts" class="muted" tabindex="-1"></p>
-        <p class="delete-warning">确认导入后，网页版数据将替换本机的全部账本。如需保留现有账本，请先保存 JSON 备份。</p>
+        <p class="muted">导入会保留本机账本，并添加网页版账本。若有账本与本机账本同名（包括已删除的账本），整批导入会失败。</p>
         <div class="dialog-actions">
           <button id="web-import-preview-cancel-button" class="ghost" type="button">取消</button>
-          <button id="web-import-apply-button" class="danger" type="button">确认导入并替换</button>
+          <button id="web-import-apply-button" class="primary" type="button">确认导入</button>
         </div>
       </section>
       <p id="web-import-status" class="data-status hidden" role="status"></p>

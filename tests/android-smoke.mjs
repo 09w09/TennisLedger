@@ -125,6 +125,25 @@ async function expectCount(selector, count) {
     `${count} elements matching ${selector}`);
 }
 
+async function openLedgerNamed(name) {
+  await eventually(() => inPage((name) => {
+    const card = [...document.querySelectorAll(".ledger-card")]
+      .find((candidate) => candidate.querySelector("h3").textContent === name);
+    const button = card?.querySelector("button");
+    if (!button || !button.getClientRects().length || button.disabled) return false;
+    button.click();
+    return true;
+  }, name), `open ledger ${name}`);
+  await expectText("#ledger-title", name);
+}
+
+async function pushBackup(file, payload) {
+  const path = join(scratch, file);
+  writeFileSync(path, JSON.stringify(payload));
+  adb("push", path, `${downloads}/${file}`);
+  deviceFiles.add(file);
+}
+
 async function addMember(name, balance) {
   await fill("#member-name", name);
   await fill("#member-balance", balance);
@@ -200,7 +219,12 @@ async function importDocument(file) {
 async function startApp() {
   adb("shell", "am", "start", "-n", `${appId}/.MainActivity`);
   await connectWebView();
-  await expectText("#page-title", "账本管理");
+  await eventually(() => inPage(() =>
+    document.readyState === "complete"
+    && !document.querySelector("#app-view").classList.contains("hidden")
+    && document.querySelector("#startup-view").classList.contains("hidden")
+    && document.querySelector("#page-title").textContent === "账本管理"),
+  "ready local ledger WebView");
 }
 
 function closeConnection() {
@@ -240,10 +264,7 @@ async function testWebImport() {
       balance_before: "0.00", balance_after: "48.25", note: "初始余额", created_at: date
     }]
   };
-  const fixturePath = join(scratch, webImportFile);
-  writeFileSync(fixturePath, JSON.stringify(fixture));
-  adb("push", fixturePath, `${downloads}/${webImportFile}`);
-  deviceFiles.add(webImportFile);
+  await pushBackup(webImportFile, fixture);
 
   // Replace only the web-import bridge methods. Confirmation still exercises
   // Android's picker and the real SQLite restore while networking is disabled.
@@ -319,7 +340,7 @@ async function testWebImport() {
   await inPage(() => window.finishDelayedWebImport());
   await expectText("#web-import-preview-counts", "1 个可用账本");
   assert.equal(await inPage(() => document.querySelector("#web-import-preview-counts").textContent.includes("99")), false);
-  await expectText("#web-import-preview", "替换");
+  await expectText("#web-import-preview", "同名");
   assert.equal(await inPage(() => window.webImportSmokeTrace.apply), 0);
 
   const discardsBeforePreviewCancel = await inPage(() => window.webImportSmokeTrace.discard);
@@ -337,21 +358,32 @@ async function testWebImport() {
   await pickerTap((node) => node.text === webImportFile || node["content-desc"] === webImportFile, webImportFile);
   await quitWebImport();
   assert.equal(await inPage(() => window.webImportSmokeTrace.apply), 1);
-  await expectCount(".ledger-card", 1);
-  await expectText(".ledger-card", "网页版迁移验收");
-  await click(".ledger-card button");
+  await expectCount(".ledger-card", 3);
+  await openLedgerNamed("网页版迁移验收");
   await expectText("#member-list", "网页用户");
   await expectText("#total-balance", "¥48.25");
   await expectCount("#transaction-list tr", 1);
-  console.log("PASS web import UI with simulated authentication, immediate cancellation, stale-response protection, counts and real SQLite replacement");
+  await click("#back-button");
+  await openWebImport();
+  await sendWebLogin();
+  await click("#web-import-apply-button");
+  await pickerDownloads();
+  await pickerTap((node) => node.text === webImportFile || node["content-desc"] === webImportFile, webImportFile);
+  await expectText("#web-import-status", "网页版迁移验收");
+  await expectText("#web-import-status", "同名");
+  await expectCount(".ledger-card", 3);
+  await click("#web-import-cancel-button");
+  await openLedgerNamed("网页版迁移验收");
+  await expectText("#total-balance", "¥48.25");
+  await expectCount("#transaction-list tr", 1);
+  console.log("PASS web import UI with simulated authentication, cancellation, stale-response protection, append and duplicate rejection using SQLite");
 }
 
 async function testLedgerDisplayAndRetry() {
   await click("#back-button");
   await fill("#ledger-name", "窄屏验收");
   await click("#create-ledger-form button[type=submit]");
-  await expectText(".ledger-card:last-child", "窄屏验收");
-  await click(".ledger-card:last-child button");
+  await openLedgerNamed("窄屏验收");
   await addMember("W".repeat(60), "0.10");
   assert(await inPage(() => {
     const row = document.querySelector("#member-list .member-row");
@@ -391,7 +423,7 @@ async function testLedgerDisplayAndRetry() {
   await wait(3500);
   await expectText("#ledger-list-retry-button", "重试");
   await click("#ledger-list-retry-button");
-  await expectText(".ledger-card:last-child", "窄屏验收");
+  await expectText("#ledger-list", "窄屏验收");
   console.log("PASS long names fit mobile layout, full notes can be read, and list read errors have a persistent retry");
 }
 
@@ -414,17 +446,14 @@ async function testBackupRegressions() {
   };
 
   async function restoreFixture(file, fixture) {
-    const path = join(scratch, file);
-    writeFileSync(path, JSON.stringify(fixture));
-    adb("push", path, `${downloads}/${file}`);
-    deviceFiles.add(file);
+    await pushBackup(file, fixture);
     await showData();
     await importDocument(file);
   }
 
+  const otherNames = await inPage(() => [...document.querySelectorAll(".ledger-card h3")].map((item) => item.textContent));
   await restoreFixture("tennisledger-qa-backup-boundary.json", payload);
-  await expectText(".ledger-card", name);
-  await click(".ledger-card button");
+  await openLedgerNamed(name);
   await expectText("#total-balance", "¥1.25");
   await expectText(".member-name", memberName);
   await click(".danger-zone summary");
@@ -440,17 +469,26 @@ async function testBackupRegressions() {
   await click("#delete-ledger-button");
   await fill("#delete-confirm-name", name.replace(/\r\n/g, "\n"));
   await click("#delete-submit-button");
-  await expectText("#ledger-empty", "还没有账本");
+  await expectCount(".ledger-card", otherNames.length);
   await fill("#ledger-name", "极端编号后仍可新建");
   await click("#create-ledger-form button[type=submit]");
-  await expectText(".ledger-card", "极端编号后仍可新建");
+  await expectText("#ledger-list", "极端编号后仍可新建");
+  await expectCount(".ledger-card", otherNames.length + 1);
 
   await restoreFixture("tennisledger-qa-backup-archive.json", {
     ...payload,
     ledgers: [{ ...payload.ledgers[0], deleted_at: createdAt }]
   });
+  await expectText("#data-status", "同名");
+  await click("#data-close-button");
+  await expectCount(".ledger-card", otherNames.length + 1);
+
+  await restoreFixture("tennisledger-qa-backup-archive-unique.json", {
+    ...payload,
+    ledgers: [{ ...payload.ledgers[0], name: "未曾导入的已删除账本", deleted_at: createdAt }]
+  });
   await expectText("#toast", "0 个可用账本、1 个已删除账本");
-  await expectText("#ledger-empty", "还没有账本");
+  await expectCount(".ledger-card", otherNames.length + 1);
   console.log("PASS upper-bound import accepts new writes, multiline member and ledger deletion work, and archive-only counts are explicit");
 }
 
@@ -459,8 +497,12 @@ async function run() {
   emulatorVerified = true;
   assert.match(adb("install", "-r", apk), /Success/);
   assert.match(adb("shell", "pm", "clear", appId), /Success/);
-  adb("shell", "cmd", "connectivity", "airplane-mode", "enable");
-  adb("shell", "svc", "wifi", "disable");
+  if (adb("shell", "settings", "get", "global", "airplane_mode_on") !== "1") {
+    adb("shell", "cmd", "connectivity", "airplane-mode", "enable");
+  }
+  if (!adb("shell", "cmd", "wifi", "status").includes("Wifi is disabled")) {
+    adb("shell", "svc", "wifi", "disable");
+  }
   assert.equal(adb("shell", "settings", "get", "global", "airplane_mode_on"), "1");
   await startApp();
   await expectText("#ledger-empty", "还没有账本");
@@ -552,18 +594,43 @@ async function run() {
   await click("#data-close-button");
   await expectCount("#transaction-list tr", 4);
 
-  await click(".danger-zone summary");
+  const mixedBackup = "tennisledger-qa-mixed-conflict.json";
+  await pushBackup(mixedBackup, {
+    ...snapshot,
+    ledgers: [{ ...snapshot.ledgers[0], id: snapshot.ledgers[0].id + 2, name: "同批次的新账本" }, ...snapshot.ledgers]
+  });
+  await showData();
+  await importDocument(mixedBackup);
+  await expectText("#data-status", "离线验收已改名");
+  await expectText("#data-status", "同名");
+  await click("#data-close-button");
+  await expectText("#ledger-title", "离线验收已改名");
+  await expectCount("#transaction-list tr", 4);
+  assert.deepEqual(await inPage(async () => {
+    const { ledgers } = await window.Capacitor.Plugins.TennisLedger.listLedgers();
+    return ledgers.map(({ name }) => name);
+  }), ["离线验收已改名"]);
+
+  const distinctBackup = "tennisledger-qa-distinct.json";
+  await pushBackup(distinctBackup, {
+    ...snapshot,
+    ledgers: [{ ...snapshot.ledgers[0], name: "离线备份已导入" }]
+  });
+  await showData();
+  await importDocument(distinctBackup);
+  await expectCount(".ledger-card", 2);
+  await openLedgerNamed("离线验收已改名");
+  if (!await inPage(() => document.querySelector(".danger-zone").open)) {
+    await click(".danger-zone summary");
+  }
   await click("#delete-ledger-button");
   await fill("#delete-confirm-name", "离线验收已改名");
   await click("#delete-submit-button");
-  await expectText("#ledger-empty", "还没有账本");
-  await showData();
-  await importDocument(backup.file);
-  await expectText(".ledger-card", "离线验收已改名");
-  await click(".ledger-card button");
+  await expectCount(".ledger-card", 1);
+  await openLedgerNamed("离线备份已导入");
   await expectText("#member-list", "Alice");
   await expectCount("#transaction-list tr", 4);
-  console.log("PASS native CSV and JSON export, ledger deletion and backup restore");
+  console.log("PASS native CSV and JSON export, ledger deletion, whole-batch duplicate rejection and non-overwriting append");
 
   const badPath = join(scratch, malformedFile);
   writeFileSync(badPath, JSON.stringify({ ...snapshot, version: -1 }));
@@ -601,8 +668,7 @@ async function run() {
   assert.equal(race.transactions[0].balance_before_cents, 100);
   assert.equal(race.transactions[0].balance_after_cents, 20);
   await click("#back-button");
-  await expectText(".ledger-card:last-child", "并发验收");
-  await click(".ledger-card:last-child button");
+  await openLedgerNamed("并发验收");
   await expectText("#total-balance", "¥1.20");
   await expectCount("#transaction-list tr", 100);
   await click("#load-more-transactions-button");

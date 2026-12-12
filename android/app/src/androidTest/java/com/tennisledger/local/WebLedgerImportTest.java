@@ -19,6 +19,7 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import javax.net.ssl.HttpsURLConnection;
+import org.json.JSONArray;
 import org.json.JSONObject;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -32,12 +33,14 @@ public final class WebLedgerImportTest {
     private static final String TOKEN = "only.this.session";
 
     @Test
-    public void signInReadsAllPagesAndCanRestoreExactCentsWithoutChangingLocalPreview() throws Exception {
+    public void signInReadsAllPagesAndAppendsExactCents() throws Exception {
         Source source = new Source();
         Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
         String databaseName = "ledger-web-test-" + UUID.randomUUID() + ".db";
         try (LedgerStore store = new LedgerStore(context, databaseName)) {
-            store.createLedger("本机账本");
+            long localId = store.createLedger("本机账本").getLong("id");
+            long overlappingId = store.createLedger("本机训练").getLong("id");
+            store.addMember(localId, "本机用户", 135);
             JSONObject snapshot = download(source);
             assertEquals("本机账本", store.listLedgers().getJSONObject(0).getString("name"));
             assertEquals(2, snapshot.getJSONArray("ledgers").length());
@@ -53,11 +56,45 @@ public final class WebLedgerImportTest {
             assertEquals(1, preview.getInt("activeLedgers"));
             assertEquals(1, preview.getInt("deletedLedgers"));
             assertEquals(preview.toString(), restored.toString());
-            assertEquals(1, store.listLedgers().length());
-            assertEquals("网页版", store.listLedgers().getJSONObject(0).getString("name"));
-            long cents = store.listMembers(2).getJSONObject(0).getLong("balance_cents");
-            assertEquals(LedgerStore.MAX_CENTS, cents);
-            assertEquals(2, store.listTransactions(2, null, 10).length());
+            JSONArray ledgers = store.listLedgers();
+            assertEquals(3, ledgers.length());
+            long importedId = 0;
+            for (int i = 0; i < ledgers.length(); i++) {
+                JSONObject row = ledgers.getJSONObject(i);
+                if (row.getString("name").equals("网页版")) importedId = row.getLong("id");
+            }
+            assertTrue(importedId > overlappingId);
+            assertEquals(135, store.listMembers(localId).getJSONObject(0).getLong("balance_cents"));
+            assertEquals(1, store.listTransactions(localId, null, 10).length());
+            assertEquals(LedgerStore.MAX_CENTS, store.listMembers(importedId).getJSONObject(0).getLong("balance_cents"));
+            assertEquals(2, store.listTransactions(importedId, null, 10).length());
+        } finally {
+            context.deleteDatabase(databaseName);
+        }
+    }
+
+    @Test
+    public void downloadedArchiveNameConflictAfterPreviewRejectsTheEntireImport() throws Exception {
+        Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        String databaseName = "ledger-web-test-" + UUID.randomUUID() + ".db";
+        try (LedgerStore store = new LedgerStore(context, databaseName)) {
+            JSONObject downloaded = download(new Source());
+            store.assertImportNamesAvailable(downloaded);
+
+            long localId = store.createLedger("历史账本").getLong("id");
+            store.addMember(localId, "本机用户", 135);
+            JSONObject before = store.snapshot();
+
+            IllegalArgumentException previewConflict = assertThrows(IllegalArgumentException.class,
+                () -> store.assertImportNamesAvailable(downloaded));
+            IllegalArgumentException conflict = assertThrows(IllegalArgumentException.class, () -> store.restore(downloaded));
+
+            assertTrue(previewConflict.getMessage().contains("历史账本"));
+            assertTrue(conflict.getMessage().contains("历史账本"));
+            JSONObject after = store.snapshot();
+            for (String table : new String[]{"ledgers", "members", "transactions"}) {
+                assertEquals(before.getJSONArray(table).toString(), after.getJSONArray(table).toString());
+            }
         } finally {
             context.deleteDatabase(databaseName);
         }

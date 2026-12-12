@@ -11,9 +11,13 @@ import java.io.IOException;
 import java.io.Writer;
 import java.math.BigDecimal;
 import java.text.SimpleDateFormat;
+import java.util.Collections;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.Locale;
+import java.util.Map;
 import java.util.TimeZone;
+import java.util.TreeMap;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -24,7 +28,7 @@ final class LedgerStore extends SQLiteOpenHelper {
     static final int MAX_PAGE_SIZE = 201;
 
     private static final int DATABASE_VERSION = 2;
-    // Keep imported IDs with room for future writes below JavaScript's integer limit.
+    // Leave room for future writes when upgrading a database with retained source IDs.
     private static final long ID_COMPACTION_THRESHOLD = MAX_ID - 1_000_000;
 
     private static final String LEDGER_COLUMNS = "id,name,created_at,deleted_at";
@@ -134,7 +138,7 @@ final class LedgerStore extends SQLiteOpenHelper {
             JSONObject ledger = requireLedger(db, ledgerId);
             ContentValues values = new ContentValues();
             values.put("name", validName);
-            values.put("name_key", validName.toLowerCase(Locale.ROOT));
+            values.put("name_key", ledgerNameKey(validName));
             try {
                 db.update("ledgers", values, "id = ?", args(ledgerId));
             } catch (SQLiteConstraintException e) {
@@ -228,15 +232,20 @@ final class LedgerStore extends SQLiteOpenHelper {
         JSONArray members = snapshot.getJSONArray("members");
         JSONArray transactions = snapshot.getJSONArray("transactions");
         return inTransaction(db -> {
-            deleteAllRows(db);
-            db.execSQL("DELETE FROM sqlite_sequence WHERE name IN ('ledgers','members','transactions')");
-            restoreLedgers(db, ledgers, legacy);
-            restoreMembers(db, members, legacy);
-            restoreTransactions(db, transactions, legacy);
-            checkRestoredBalances(db);
-            repairIdSpace(db);
+            assertImportNamesAvailable(db, ledgers);
+            Map<Long, Long> ledgerIds = appendLedgers(db, ledgers, legacy);
+            Map<Long, Long> memberIds = appendMembers(db, members, legacy, ledgerIds);
+            appendTransactions(db, transactions, legacy, ledgerIds, memberIds);
+            if (!memberIds.isEmpty()) {
+                // Generated IDs put the newly imported members after all existing members.
+                checkImportedBalances(db, Collections.min(memberIds.values()));
+            }
             return importCounts(snapshot);
         });
+    }
+
+    void assertImportNamesAvailable(JSONObject snapshot) throws JSONException {
+        assertImportNamesAvailable(getReadableDatabase(), snapshot.getJSONArray("ledgers"));
     }
 
     static JSONObject importCounts(JSONObject snapshot) throws JSONException {
@@ -409,9 +418,13 @@ final class LedgerStore extends SQLiteOpenHelper {
     private static ContentValues ledgerValues(String name, String createdAt) {
         ContentValues values = new ContentValues();
         values.put("name", name);
-        values.put("name_key", name.toLowerCase(Locale.ROOT));
+        values.put("name_key", ledgerNameKey(name));
         values.put("created_at", createdAt);
         return values;
+    }
+
+    private static String ledgerNameKey(String name) {
+        return name.toLowerCase(Locale.ROOT);
     }
 
     private static ContentValues memberValues(long ledgerId, String name, long balance, String createdAt) {
@@ -495,49 +508,89 @@ final class LedgerStore extends SQLiteOpenHelper {
         return new IllegalArgumentException(message);
     }
 
-    private static void restoreLedgers(SQLiteDatabase db, JSONArray ledgers, boolean legacy) throws JSONException {
+    private static void assertImportNamesAvailable(SQLiteDatabase db, JSONArray ledgers) throws JSONException {
+        if (ledgers.length() == 0) return;
+        Map<String, String> incomingNames = new HashMap<>();
         for (int i = 0; i < ledgers.length(); i++) {
-            JSONObject row = ledgers.getJSONObject(i);
-            String name = validName(LedgerBackup.requiredText(row, "name"), "账本名称");
-            ContentValues values = ledgerValues(name, LedgerBackup.timestamp(row, "created_at", false));
-            values.put("id", LedgerBackup.id(row, "id", legacy));
-            values.put("deleted_at", LedgerBackup.timestamp(row, "deleted_at", true));
-            db.insertOrThrow("ledgers", null, values);
+            String name = importedLedgerName(ledgers.getJSONObject(i));
+            incomingNames.put(ledgerNameKey(name), name);
+        }
+        try (Cursor cursor = db.rawQuery("SELECT name_key FROM ledgers", null)) {
+            while (cursor.moveToNext()) {
+                String name = incomingNames.get(cursor.getString(0));
+                if (name != null) throw invalid("本机已存在同名账本“" + name + "”，无法导入。");
+            }
         }
     }
 
-    private static void restoreMembers(SQLiteDatabase db, JSONArray members, boolean legacy) throws JSONException {
-        for (int i = 0; i < members.length(); i++) {
-            JSONObject row = members.getJSONObject(i);
-            ContentValues values = memberValues(LedgerBackup.id(row, "ledger_id", legacy),
+    private static String importedLedgerName(JSONObject row) throws JSONException {
+        return validName(LedgerBackup.requiredText(row, "name"), "账本名称");
+    }
+
+    private static Map<Long, JSONObject> rowsById(JSONArray rows, boolean legacy) throws JSONException {
+        // Inserting in source ID order preserves transaction order and list sort tie-breakers.
+        Map<Long, JSONObject> sorted = new TreeMap<>();
+        for (int i = 0; i < rows.length(); i++) {
+            JSONObject row = rows.getJSONObject(i);
+            if (sorted.put(LedgerBackup.id(row, "id", legacy), row) != null) {
+                throw invalid("备份中存在重复的数据编号。");
+            }
+        }
+        return sorted;
+    }
+
+    private static long importedId(Map<Long, Long> ids, JSONObject row, String key, boolean legacy) throws JSONException {
+        Long id = ids.get(LedgerBackup.id(row, key, legacy));
+        if (id == null) throw invalid("备份中的账本或用户关联不存在。");
+        return id;
+    }
+
+    private static Map<Long, Long> appendLedgers(SQLiteDatabase db, JSONArray ledgers, boolean legacy) throws JSONException {
+        Map<Long, Long> ids = new HashMap<>();
+        for (Map.Entry<Long, JSONObject> entry : rowsById(ledgers, legacy).entrySet()) {
+            JSONObject row = entry.getValue();
+            ContentValues values = ledgerValues(importedLedgerName(row), LedgerBackup.timestamp(row, "created_at", false));
+            values.put("deleted_at", LedgerBackup.timestamp(row, "deleted_at", true));
+            ids.put(entry.getKey(), db.insertOrThrow("ledgers", null, values));
+        }
+        return ids;
+    }
+
+    private static Map<Long, Long> appendMembers(SQLiteDatabase db, JSONArray members, boolean legacy,
+        Map<Long, Long> ledgerIds) throws JSONException {
+        Map<Long, Long> ids = new HashMap<>();
+        for (Map.Entry<Long, JSONObject> entry : rowsById(members, legacy).entrySet()) {
+            JSONObject row = entry.getValue();
+            ContentValues values = memberValues(importedId(ledgerIds, row, "ledger_id", legacy),
                 validName(LedgerBackup.requiredText(row, "name"), "用户姓名"),
                 LedgerBackup.cents(row, "balance", legacy), LedgerBackup.timestamp(row, "created_at", false));
-            values.put("id", LedgerBackup.id(row, "id", legacy));
-            db.insertOrThrow("members", null, values);
+            ids.put(entry.getKey(), db.insertOrThrow("members", null, values));
         }
+        return ids;
     }
 
-    private static void restoreTransactions(SQLiteDatabase db, JSONArray transactions, boolean legacy) throws JSONException {
-        for (int i = 0; i < transactions.length(); i++) {
-            JSONObject row = transactions.getJSONObject(i);
-            Long memberId = row.get("member_id") == JSONObject.NULL ? null : LedgerBackup.id(row, "member_id", legacy);
-            ContentValues values = transactionValues(LedgerBackup.id(row, "ledger_id", legacy), memberId,
+    private static void appendTransactions(SQLiteDatabase db, JSONArray transactions, boolean legacy,
+        Map<Long, Long> ledgerIds, Map<Long, Long> memberIds) throws JSONException {
+        for (JSONObject row : rowsById(transactions, legacy).values()) {
+            Long memberId = row.get("member_id") == JSONObject.NULL
+                ? null : importedId(memberIds, row, "member_id", legacy);
+            ContentValues values = transactionValues(importedId(ledgerIds, row, "ledger_id", legacy), memberId,
                 validName(LedgerBackup.requiredText(row, "member_name"), "用户姓名"),
                 LedgerBackup.cents(row, "amount", legacy), LedgerBackup.cents(row, "balance_before", legacy),
                 LedgerBackup.cents(row, "balance_after", legacy), checkedNote(LedgerBackup.optionalText(row, "note")),
                 LedgerBackup.timestamp(row, "created_at", false));
-            values.put("id", LedgerBackup.id(row, "id", legacy));
             db.insertOrThrow("transactions", null, values);
         }
     }
 
-    private static void checkRestoredBalances(SQLiteDatabase db) {
+    private static void checkImportedBalances(SQLiteDatabase db, long firstImportedMemberId) {
         String query = """
             SELECT m.id,m.name,m.balance_cents,t.member_name,t.balance_before_cents,t.balance_after_cents
             FROM members AS m LEFT JOIN transactions AS t ON t.member_id = m.id
+            WHERE m.id >= ?
             ORDER BY m.id,t.id
             """;
-        try (Cursor cursor = db.rawQuery(query, null)) {
+        try (Cursor cursor = db.rawQuery(query, args(firstImportedMemberId))) {
             long memberId = 0;
             long balance = 0;
             long after = 0;

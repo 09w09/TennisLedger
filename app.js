@@ -936,19 +936,19 @@
 
   async function finishImport(dialog, result, message) {
     $("ledger-name").value = "";
-    const refreshed = await showLedgerList({ force: true, clear: true });
+    const refreshed = await showLedgerList({ force: true });
     dialog.close();
-    if (refreshed && result.activeLedgers === 0 && result.deletedLedgers > 0) {
-      $("ledger-empty-description").textContent = `已恢复 ${result.deletedLedgers} 个已删除账本，列表只显示可用账本。`;
+    if (refreshed && result.activeLedgers === 0 && result.deletedLedgers > 0 && !$("ledger-empty").classList.contains("hidden")) {
+      $("ledger-empty-description").textContent = `已导入 ${result.deletedLedgers} 个已删除账本，列表只显示可用账本。`;
     }
     const completed = `${message}，共 ${formatImportCounts(result)}。`;
     showToast(refreshed ? completed : `${completed} 请重试加载账本列表。`, refreshed ? "success" : "error");
   }
 
   async function handleBackupImport(event) {
-    await runDataOperation(event.currentTarget, "正在恢复账本…", async () => {
+    await runDataOperation(event.currentTarget, "正在导入账本…", async () => {
       const result = await store.importBackup();
-      if (!result.cancelled) await finishImport($("data-dialog"), result, "备份已恢复");
+      if (!result.cancelled) await finishImport($("data-dialog"), result, "备份账本已导入");
     });
   }
 

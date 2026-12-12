@@ -192,6 +192,22 @@ public final class TennisLedgerPlugin extends Plugin {
     private void readWebImport(WebImportRequest request, String email, String password) {
         try {
             JSONObject snapshot = webImport.download(email, password, request.cancellation);
+            synchronized (webImportLock) {
+                if (webImportRequest == request) worker.execute(() -> prepareWebImportPreview(request, snapshot));
+            }
+        } catch (CancellationException e) {
+            finishWebImportRead(request, null, null, null);
+        } catch (IllegalArgumentException e) {
+            finishWebImportRead(request, null, null, e.getMessage());
+        } catch (RuntimeException e) {
+            finishWebImportRead(request, null, null, "读取网页版账本失败，请重试。");
+        }
+    }
+
+    private void prepareWebImportPreview(WebImportRequest request, JSONObject snapshot) {
+        try {
+            request.cancellation.check();
+            store.assertImportNamesAvailable(snapshot);
             JSObject counts = importResult(LedgerStore.importCounts(snapshot));
             finishWebImportRead(request, snapshot, counts, null);
         } catch (CancellationException e) {

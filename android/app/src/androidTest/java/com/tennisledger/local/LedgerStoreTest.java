@@ -5,7 +5,6 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import android.content.Context;
-import android.database.Cursor;
 import android.database.sqlite.SQLiteConstraintException;
 import android.database.sqlite.SQLiteDatabase;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
@@ -102,6 +101,91 @@ public final class LedgerStoreTest {
     }
 
     @Test
+    public void restoreAppendsWithNewIdsAndPreservesBothHistories() throws Exception {
+        long localLedger = ledger("本机账本");
+        long localMember = store.addMember(localLedger, "甲", 200);
+        store.adjustBalance(localLedger, localMember, -50, "本机扣款");
+        JSONObject before = store.snapshot();
+        JSONObject backup = readBackup("""
+            {"format":"tennisledger-local","version":1,
+              "ledgers":[{"id":1,"name":"导入账本","created_at":"2026-08-12T10:00:00Z","deleted_at":null}],
+              "members":[{"id":1,"ledger_id":1,"name":"乙","balance_cents":125,"created_at":"2026-08-12T10:00:00Z"}],
+              "transactions":[
+                {"id":2,"ledger_id":1,"member_id":1,"member_name":"乙","amount_cents":25,
+                 "balance_before_cents":100,"balance_after_cents":125,"note":"导入充值","created_at":"2026-08-12T10:00:00Z"},
+                {"id":1,"ledger_id":1,"member_id":1,"member_name":"乙","amount_cents":100,
+                 "balance_before_cents":0,"balance_after_cents":100,"note":"导入初始余额","created_at":"2026-08-12T10:00:00Z"},
+                {"id":3,"ledger_id":1,"member_id":null,"member_name":"已删除用户","amount_cents":50,
+                 "balance_before_cents":0,"balance_after_cents":50,"note":"历史备注","created_at":"2026-08-12T10:00:00Z"}]}
+            """);
+
+        JSONObject counts = store.restore(backup);
+
+        assertEquals(1, counts.getInt("ledgers"));
+        JSONArray ledgers = store.listLedgers();
+        assertEquals(2, ledgers.length());
+        long importedLedger = ledgerRow(ledgers, "导入账本").getLong("id");
+        assertTrue(importedLedger > localLedger);
+        assertEquals(localLedger, ledgerRow(ledgers, "本机账本").getLong("id"));
+        JSONObject importedMember = store.listMembers(importedLedger).getJSONObject(0);
+        long importedMemberId = importedMember.getLong("id");
+        assertTrue(importedMemberId > localMember);
+        assertEquals(125, importedMember.getLong("balance_cents"));
+        JSONArray history = store.listTransactions(importedLedger, null, 10);
+        assertEquals(3, history.length());
+        assertTrue(history.getJSONObject(0).isNull("member_id"));
+        assertEquals("历史备注", history.getJSONObject(0).getString("note"));
+        assertEquals(importedMemberId, history.getJSONObject(1).getLong("member_id"));
+        assertEquals(125, history.getJSONObject(1).getLong("balance_after_cents"));
+        assertEquals(importedMemberId, history.getJSONObject(2).getLong("member_id"));
+        assertTrue(history.getJSONObject(2).getLong("id") > 2);
+
+        JSONObject after = store.snapshot();
+        for (String table : new String[]{"ledgers", "members", "transactions"}) {
+            JSONArray original = before.getJSONArray(table);
+            for (int i = 0; i < original.length(); i++) {
+                assertEquals(original.getJSONObject(i).toString(), after.getJSONArray(table).getJSONObject(i).toString());
+            }
+        }
+    }
+
+    @Test
+    public void restoreRejectsAnEntireBatchWhenAnActiveNameMatches() throws Exception {
+        long localLedger = ledger("Court Fees");
+        store.addMember(localLedger, "甲", 200);
+        JSONObject before = store.snapshot();
+        JSONObject backup = readBackup("""
+            {"format":"tennisledger-local","version":1,
+              "ledgers":[{"id":1,"name":"新账本","created_at":"2026-08-12T10:00:00Z","deleted_at":null},
+                         {"id":2,"name":"  court FEES  ","created_at":"2026-08-12T10:00:00Z","deleted_at":null}],
+              "members":[],"transactions":[]}
+            """);
+
+        IllegalArgumentException conflict = assertThrows(IllegalArgumentException.class, () -> store.restore(backup));
+        assertTrue(conflict.getMessage().contains("court FEES"));
+
+        assertSnapshotContents(before, store.snapshot());
+        assertEquals(localLedger + 1, ledger("冲突后新建"));
+    }
+
+    @Test
+    public void restoreRejectsANameUsedByAnArchivedLedger() throws Exception {
+        long archivedLedger = ledger("Archived Court");
+        store.addMember(archivedLedger, "甲", 200);
+        store.deleteLedger(archivedLedger, "Archived Court");
+        JSONObject before = store.snapshot();
+        JSONObject backup = readBackup("""
+            {"format":"tennisledger-local","version":1,
+              "ledgers":[{"id":1,"name":"archived court","created_at":"2026-08-12T10:00:00Z","deleted_at":null}],
+              "members":[],"transactions":[]}
+            """);
+
+        assertThrows(IllegalArgumentException.class, () -> store.restore(backup));
+
+        assertSnapshotContents(before, store.snapshot());
+    }
+
+    @Test
     public void backupRoundTripPreservesDeletedDataAndRejectsInconsistentRestore() throws Exception {
         long activeId = ledger("费用");
         long activeMember = store.addMember(activeId, "甲", 100);
@@ -118,28 +202,37 @@ public final class LedgerStoreTest {
 
         JSONObject snapshot = store.snapshot();
         JSONObject imported = readBackup(snapshot.toString());
-        ledger("会被覆盖");
+        store.close();
+        context.deleteDatabase(databaseName);
+        store = new LedgerStore(context, databaseName);
         JSONObject counts = store.restore(imported);
         assertEquals(2, counts.getInt("ledgers"));
         assertEquals(1, counts.getInt("activeLedgers"));
         assertEquals(1, counts.getInt("deletedLedgers"));
-        assertEquals(1, store.listLedgers().length());
-        assertEquals(111, balance(activeId));
-        JSONArray transactions = store.listTransactions(activeId, null, 100);
+        JSONArray active = store.listLedgers();
+        assertEquals(1, active.length());
+        long restoredActiveId = ledgerRow(active, "费用").getLong("id");
+        assertEquals(111, balance(restoredActiveId));
+        JSONArray transactions = store.listTransactions(restoredActiveId, null, 100);
+        assertEquals(3, transactions.length());
         assertTrue(transactions.getJSONObject(0).isNull("member_id"));
-        assertEquals(snapshot.getJSONArray("transactions").toString(), store.snapshot().getJSONArray("transactions").toString());
-        assertEquals(snapshot.getJSONArray("ledgers").toString(), store.snapshot().getJSONArray("ledgers").toString());
+        assertEquals("乙", transactions.getJSONObject(0).getString("member_name"));
+        assertEquals("=1+1", transactions.getJSONObject(1).getString("note"));
+        JSONObject restored = store.snapshot();
+        JSONObject restoredArchive = ledgerRow(restored.getJSONArray("ledgers"), "旧账本");
+        assertEquals(snapshot.getJSONArray("ledgers").getJSONObject(1).getString("deleted_at"),
+            restoredArchive.getString("deleted_at"));
 
         JSONObject invalid = readBackup(snapshot.toString());
+        invalid.getJSONArray("ledgers").getJSONObject(0).put("name", "无效账本");
+        invalid.getJSONArray("ledgers").getJSONObject(1).put("name", "无效账本的归档");
         invalid.getJSONArray("members").getJSONObject(0).put("balance_cents", 999);
         assertThrows(IllegalArgumentException.class, () -> store.restore(invalid));
-        assertEquals(111, balance(activeId));
-        assertEquals(3, store.listTransactions(activeId, null, 100).length());
+        assertSnapshotContents(restored, store.snapshot());
 
         invalid.getJSONArray("transactions").getJSONObject(0).put("ledger_id", deletedId);
         assertThrows(SQLiteConstraintException.class, () -> store.restore(invalid));
-        assertEquals(1, store.listLedgers().length());
-        assertEquals(111, balance(activeId));
+        assertSnapshotContents(restored, store.snapshot());
     }
 
     @Test
@@ -154,17 +247,21 @@ public final class LedgerStoreTest {
                                "note":null,"created_at":"2026-08-12T10:00:00.123456+08:00"}]}
             """);
         store.restore(backup);
-        assertEquals(LedgerStore.MAX_CENTS, balance(1));
-        assertEquals("2026-08-12T02:00:00.123456000Z", store.listLedgers().getJSONObject(0).getString("created_at"));
-        JSONObject tx = store.listTransactions(1, null, 10).getJSONObject(0);
+        JSONObject imported = ledgerRow(store.listLedgers(), "账本");
+        long ledgerId = imported.getLong("id");
+        assertEquals(LedgerStore.MAX_CENTS, balance(ledgerId));
+        assertEquals("2026-08-12T02:00:00.123456000Z", imported.getString("created_at"));
+        JSONObject tx = store.listTransactions(ledgerId, null, 10).getJSONObject(0);
         assertEquals(LedgerStore.MAX_CENTS, tx.getLong("amount_cents"));
         assertTrue(tx.isNull("note"));
 
+        JSONObject before = store.snapshot();
+        backup.getJSONArray("ledgers").getJSONObject(0).put("name", "金额无效的备份");
         backup.getJSONArray("members").getJSONObject(0).put("balance", "1E+200000000");
         assertThrows(IllegalArgumentException.class, () -> store.restore(backup));
         backup.getJSONArray("members").getJSONObject(0).put("balance", "0.001");
         assertThrows(IllegalArgumentException.class, () -> store.restore(backup));
-        assertEquals(LedgerStore.MAX_CENTS, balance(1));
+        assertSnapshotContents(before, store.snapshot());
     }
 
     @Test
@@ -188,7 +285,7 @@ public final class LedgerStoreTest {
     }
 
     @Test
-    public void versionOneUpgradeRecoversPoisonedSequencesAfterOrdinaryBackupRestore() throws Exception {
+    public void versionOneUpgradeRecoversPoisonedSequences() throws Exception {
         long ledgerId = ledger("普通账本");
         long memberId = store.addMember(ledgerId, "甲", 100);
         store.adjustBalance(ledgerId, memberId, 15, "余额变更");
@@ -227,7 +324,7 @@ public final class LedgerStoreTest {
     }
 
     @Test
-    public void restoreCompactsHighIdsAndCanRestoreOrdinaryBackupAfterward() throws Exception {
+    public void restoreRemapsHighIdsAndCanAppendAnOrdinaryBackupAfterward() throws Exception {
         JSONObject counts = store.restore(highIdBackup());
         assertEquals(2, counts.getInt("ledgers"));
         assertEquals(1, counts.getInt("activeLedgers"));
@@ -241,21 +338,24 @@ public final class LedgerStoreTest {
             """));
         assertEquals(1, counts.getInt("activeLedgers"));
         assertEquals(0, counts.getInt("deletedLedgers"));
-        assertEquals(41, ledger("从普通备份继续新建"));
-        assertEquals(1, store.addMember(40, "从普通备份继续记账", 100));
-        assertEquals(105, store.adjustBalance(40, 1, 5, "普通备份记账"));
+        JSONArray ledgers = store.listLedgers();
+        assertEquals(3, ledgers.length());
+        long ordinaryId = ledgerRow(ledgers, "普通备份").getLong("id");
+        assertTrue(ledger("从普通备份继续新建") > ordinaryId);
+        long memberId = store.addMember(ordinaryId, "从普通备份继续记账", 100);
+        assertEquals(105, store.adjustBalance(ordinaryId, memberId, 5, "普通备份记账"));
     }
 
     @Test
-    public void failedIdCompactionRollsBackReplaceAndItsSequences() throws Exception {
+    public void failedRestoreRollsBackAppendedRowsAndTheirSequences() throws Exception {
         long ledgerId = ledger("原有账本");
         long memberId = store.addMember(ledgerId, "测试用户", 100);
         JSONObject before = store.snapshot();
         SQLiteDatabase db = store.getWritableDatabase();
         db.execSQL("""
-            CREATE TRIGGER reject_compacted_row BEFORE INSERT ON ledgers
-            WHEN NEW.name = '活动账本' AND NEW.id < 1000
-            BEGIN SELECT RAISE(ABORT,'forced compaction failure'); END
+            CREATE TRIGGER reject_imported_history BEFORE INSERT ON transactions
+            WHEN NEW.note = '追加的备注'
+            BEGIN SELECT RAISE(ABORT,'forced history failure'); END
             """);
 
         assertThrows(SQLiteConstraintException.class, () -> store.restore(highIdBackup()));
@@ -263,14 +363,12 @@ public final class LedgerStoreTest {
         assertEquals(ledgerId + 1, ledger("故障后新建"));
         assertEquals(memberId + 1, store.addMember(ledgerId, "故障后新增用户", 100));
         assertEquals(105, store.adjustBalance(ledgerId, memberId, 5, "故障后记账"));
-        try (Cursor cursor = db.rawQuery("SELECT count(*) FROM sqlite_temp_master WHERE name LIKE 'repair_%'", null)) {
-            assertTrue(cursor.moveToFirst());
-            assertEquals(0, cursor.getInt(0));
-        }
+        assertEquals(3, store.listTransactions(ledgerId, null, 10).getJSONObject(0).getLong("id"));
 
-        db.execSQL("DROP TRIGGER reject_compacted_row");
+        db.execSQL("DROP TRIGGER reject_imported_history");
         store.restore(highIdBackup());
         assertHighIdDataRecovered();
+        assertEquals(105, store.listTransactions(ledgerId, null, 10).getJSONObject(0).getLong("balance_after_cents"));
     }
 
     private void reopenVersionOneDatabase() {
@@ -289,17 +387,22 @@ public final class LedgerStoreTest {
     private void assertHighIdDataRecovered() throws Exception {
         JSONObject snapshot = store.snapshot();
         JSONArray ledgers = snapshot.getJSONArray("ledgers");
-        assertEquals("归档账本", ledgers.getJSONObject(0).getString("name"));
-        assertEquals(SAMPLE_TIME, ledgers.getJSONObject(0).getString("deleted_at"));
-        long archivedId = ledgers.getJSONObject(0).getLong("id");
-        long activeId = ledgers.getJSONObject(1).getLong("id");
-        assertEquals("活动账本", store.listLedgers().getJSONObject(0).getString("name"));
+        JSONObject archived = ledgerRow(ledgers, "归档账本");
+        assertEquals(SAMPLE_TIME, archived.getString("deleted_at"));
+        long archivedId = archived.getLong("id");
+        long activeId = ledgerRow(store.listLedgers(), "活动账本").getLong("id");
         JSONObject member = store.listMembers(activeId).getJSONObject(0);
         assertEquals("多行\n名字", member.getString("name"));
         long memberId = member.getLong("id");
         assertEquals(115, member.getLong("balance_cents"));
 
-        JSONArray transactions = snapshot.getJSONArray("transactions");
+        JSONArray transactions = new JSONArray();
+        JSONArray allTransactions = snapshot.getJSONArray("transactions");
+        for (int i = 0; i < allTransactions.length(); i++) {
+            JSONObject tx = allTransactions.getJSONObject(i);
+            long ledgerId = tx.getLong("ledger_id");
+            if (ledgerId == activeId || ledgerId == archivedId) transactions.put(tx);
+        }
         assertEquals(3, transactions.length());
         assertEquals("初始余额", transactions.getJSONObject(0).getString("note"));
         assertEquals(memberId, transactions.getJSONObject(0).getLong("member_id"));
@@ -335,6 +438,14 @@ public final class LedgerStoreTest {
 
     private long ledger(String name) throws Exception {
         return store.createLedger(name).getLong("id");
+    }
+
+    private static JSONObject ledgerRow(JSONArray ledgers, String name) throws Exception {
+        for (int i = 0; i < ledgers.length(); i++) {
+            JSONObject row = ledgers.getJSONObject(i);
+            if (row.getString("name").equals(name)) return row;
+        }
+        throw new AssertionError("Missing ledger: " + name);
     }
 
     private long balance(long ledgerId) throws Exception {
