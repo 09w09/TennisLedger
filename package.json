@@ -1,0 +1,20 @@
+{
+  "name": "tennisledger-android-local",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build:web": "node scripts/build-web.mjs",
+    "sync:android": "npm run build:web && cap sync android"
+  },
+  "dependencies": {
+    "@capacitor/android": "8.7.1",
+    "@capacitor/core": "8.7.1"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "8.7.1"
+  }
+}

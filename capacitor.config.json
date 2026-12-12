@@ -1,0 +1,19 @@
+{
+  "appId": "com.tennisledger.local",
+  "appName": "TennisLedger",
+  "webDir": "www",
+  "android": {
+    "allowMixedContent": false,
+    "minWebViewVersion": 108
+  },
+  "plugins": {
+    "SystemBars": {
+      "insetsHandling": "native",
+      "initialViewportFitValueHint": "cover",
+      "style": "LIGHT"
+    }
+  },
+  "server": {
+    "errorPath": "webview-error.html"
+  }
+}

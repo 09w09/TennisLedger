@@ -1,16 +1,12 @@
 (() => {
   "use strict";
 
-  const config = window.TENNIS_LEDGER_CONFIG ?? {};
-  const SUPABASE_PLACEHOLDER = "YOUR_PROJECT";
-  const KEY_PLACEHOLDER = "YOUR_PUBLISHABLE_KEY";
   const TRANSACTION_PAGE_SIZE = 100;
+  const MAX_CENTS = 99_999_999_999_999;
+  const integerFormat = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 0 });
+  const store = window.Capacitor?.Plugins?.TennisLedger;
 
   const state = {
-    client: null,
-    session: null,
-    isAdmin: false,
-    shareToken: null,
     currentLedger: null,
     members: [],
     transactions: [],
@@ -18,7 +14,8 @@
     detailRequestId: 0,
     detailReady: false,
     detailMutationPending: false,
-    passwordMutationPending: false,
+    createPending: false,
+    dataPending: false,
     pendingMember: null,
     deletingMember: null,
     ledgerListRequestId: 0,
@@ -29,9 +26,6 @@
   const $ = (id) => document.getElementById(id);
 
   const views = {
-    setup: $("setup-view"),
-    login: $("login-view"),
-    shareError: $("share-error-view"),
     app: $("app-view"),
     ledgerList: $("ledger-list-view"),
     ledgerDetail: $("ledger-detail-view")
@@ -42,50 +36,6 @@
     views.ledgerList.classList.toggle("hidden", detailOpen);
     views.ledgerDetail.classList.toggle("hidden", !detailOpen);
     views.app.classList.toggle("detail-open", detailOpen);
-  }
-
-  function showOnly(viewName) {
-    [views.setup, views.login, views.shareError, views.app]
-      .filter(Boolean)
-      .forEach((el) => el.classList.add("hidden"));
-    if (!views[viewName]) throw new Error("页面文件版本不一致，请重新部署全部网页文件。");
-    views[viewName].classList.remove("hidden");
-  }
-
-  function setOptionalText(id, text) {
-    const element = $(id);
-    if (element) element.textContent = text;
-  }
-
-  function setOptionalHidden(id, hidden) {
-    const element = $(id);
-    if (element) element.classList.toggle("hidden", hidden);
-  }
-
-  function getShareTokenFromUrl() {
-    const url = new URL(window.location.href);
-    const hashParams = new URLSearchParams(url.hash.slice(1));
-    const value = hashParams.get("ledger") ?? url.searchParams.get("ledger");
-    if (value === null) return null;
-    return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value)
-      ? value
-      : "";
-  }
-
-  function clearShareTokenFromUrl() {
-    const url = new URL(window.location.href);
-    url.searchParams.delete("ledger");
-    const hashParams = new URLSearchParams(url.hash.slice(1));
-    hashParams.delete("ledger");
-    url.hash = hashParams.toString();
-    window.history.replaceState(null, "", url);
-  }
-
-  function buildShareUrl(ledger) {
-    const url = new URL(window.location.href);
-    url.search = "";
-    url.hash = new URLSearchParams({ ledger: ledger.share_token }).toString();
-    return url.toString();
   }
 
   function setButtonBusy(button, busy, busyText = "处理中…") {
@@ -112,55 +62,31 @@
     state.toastTimer = window.setTimeout(() => toast.classList.add("hidden"), 3200);
   }
 
-  function setLoginError(message = "") {
-    const el = $("login-error");
-    el.textContent = message;
-    el.classList.toggle("hidden", !message);
-  }
-
-  function isConfigured() {
-    return Boolean(
-      config.supabaseUrl &&
-      config.supabasePublishableKey &&
-      !config.supabaseUrl.includes(SUPABASE_PLACEHOLDER) &&
-      !config.supabasePublishableKey.includes(KEY_PLACEHOLDER)
-    );
-  }
-
-  function isPrivilegedKey() {
-    const key = String(config.supabasePublishableKey || "");
-    if (key.startsWith("sb_secret_")) return true;
-
-    try {
-      const payloadPart = key.split(".")[1];
-      if (!payloadPart) return false;
-      const normalized = payloadPart.replace(/-/g, "+").replace(/_/g, "/");
-      const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, "=");
-      const payload = JSON.parse(window.atob(padded));
-      return payload.role === "service_role";
-    } catch {
-      return false;
-    }
+  function parseCents(value) {
+    const text = value.trim();
+    if (!/^(?:\d+(?:\.\d{0,2})?|\.\d{1,2})$/.test(text)) return null;
+    const [yuan, fraction = ""] = text.split(".");
+    const cents = BigInt(yuan || "0") * 100n + BigInt(fraction.padEnd(2, "0"));
+    return cents <= BigInt(MAX_CENTS) ? Number(cents) : null;
   }
 
   function formatMoney(value, withSymbol = true) {
-    const number = Number(value || 0);
-    const text = new Intl.NumberFormat("zh-CN", {
-      minimumFractionDigits: 2,
-      maximumFractionDigits: 2
-    }).format(number);
-    return withSymbol ? `¥${text}` : text;
+    const cents = BigInt(value);
+    const absolute = cents < 0n ? -cents : cents;
+    const yuan = integerFormat.format(absolute / 100n);
+    const fraction = String(absolute % 100n).padStart(2, "0");
+    return `${withSymbol ? "¥" : ""}${cents < 0n ? "-" : ""}${yuan}.${fraction}`;
   }
 
-  function formatSignedAmount(value) {
-    const number = Number(value || 0);
-    if (number > 0) return `+${formatMoney(number, false)}`;
-    return formatMoney(number, false);
+  function formatSignedAmount(cents) {
+    return `${cents > 0 ? "+" : ""}${formatMoney(cents, false)}`;
   }
 
   function formatSummaryAmount(value) {
-    const fixed = Number(value || 0).toFixed(2);
-    return fixed.replace(/\.00$/, "").replace(/(\.\d)0$/, "$1");
+    const cents = BigInt(value);
+    const yuan = cents / 100n;
+    const fraction = String(cents % 100n).padStart(2, "0").replace(/0+$/, "");
+    return fraction ? `${yuan}.${fraction}` : String(yuan);
   }
 
   function formatDate(value) {
@@ -175,32 +101,24 @@
   }
 
   function totalBalance() {
-    const cents = state.members.reduce(
-      (sum, member) => sum + Math.round(Number(member.balance) * 100),
-      0
-    );
-    return cents / 100;
+    return state.members.reduce((sum, member) => sum + BigInt(member.balance_cents), 0n);
   }
 
   function syncDetailControls() {
     const disabled = !state.detailReady || state.detailMutationPending;
-    const controls = [$("copy-summary-button"), $("load-more-transactions-button")];
-    if (state.isAdmin) {
-      controls.push(
-        $("rename-ledger-button"),
-        $("delete-ledger-button"),
-        $("copy-share-link-button"),
-        $("add-member-form").querySelector("button[type='submit']")
-      );
-    }
+    const controls = [
+      $("copy-summary-button"),
+      $("load-more-transactions-button"),
+      $("rename-ledger-button"),
+      $("delete-ledger-button"),
+      $("add-member-form").querySelector("button[type='submit']")
+    ];
     controls.forEach((button) => {
-      if (button) button.disabled = disabled || button.dataset.busy === "true";
+      button.disabled = disabled || button.dataset.busy === "true";
     });
     const deleteMemberButton = $("delete-member-button");
-    if (state.isAdmin && deleteMemberButton) {
-      deleteMemberButton.disabled =
-        disabled || state.members.length === 0 || deleteMemberButton.dataset.busy === "true";
-    }
+    deleteMemberButton.disabled =
+      disabled || state.members.length === 0 || deleteMemberButton.dataset.busy === "true";
     $("member-list").querySelectorAll("button").forEach((button) => {
       button.disabled = disabled || button.dataset.busy === "true";
     });
@@ -209,8 +127,7 @@
   function setDetailMutationPending(pending) {
     state.detailMutationPending = pending;
     $("back-button").disabled = pending;
-    $("logout-button").disabled = pending || state.passwordMutationPending;
-    $("change-password-button").disabled = pending || state.passwordMutationPending;
+    $("data-menu-button").disabled = pending;
     syncDetailControls();
   }
 
@@ -224,19 +141,13 @@
   }
 
   function normalizeError(error) {
-    const message = error?.message || String(error || "未知错误");
-    if (message.includes("Invalid login credentials")) return "邮箱或密码错误。";
-    if (message.includes("Email not confirmed")) return "该账号的邮箱还没有确认。";
-    if (message.includes("duplicate key") && message.includes("ledgers_active_name_unique")) return "已经存在同名账本。";
-    if (message.includes("duplicate key") && message.includes("members_ledger_id_name_key")) return "这个账本里已经存在同名用户。";
-    if (message.includes("Only administrators")) return "当前账号没有管理员权限。";
-    if (message.includes("Ledger name must be between")) return "账本名称必须是 1 到 60 个字符。";
-    if (message.includes("Ledger does not exist")) return "账本不存在或已经被删除。";
-    if (message.includes("Initial balance cannot be negative")) return "初始余额不能小于 0。";
-    if (message.includes("Balance cannot be negative")) return "余额不能小于 0，扣减金额不能超过当前余额。";
-    if (message.includes("Member name confirmation does not match")) return "输入的用户姓名不匹配。";
-    if (message.includes("Member does not exist")) return "用户不存在或已经被删除。";
-    return message;
+    return error?.message || String(error || "未知错误");
+  }
+
+  function setFormError(id, message = "") {
+    const element = $(id);
+    element.textContent = message;
+    element.classList.toggle("hidden", !message);
   }
 
   function createTextElement(tag, className, text) {
@@ -244,247 +155,6 @@
     if (className) el.className = className;
     el.textContent = text;
     return el;
-  }
-
-  async function ensureAdmin() {
-    const { data, error } = await state.client
-      .from("admins")
-      .select("user_id")
-      .eq("user_id", state.session.user.id)
-      .maybeSingle();
-
-    if (error) throw error;
-    return Boolean(data);
-  }
-
-  async function enterApp() {
-    state.shareToken = null;
-    state.isAdmin = await ensureAdmin();
-    if (!state.isAdmin) {
-      await state.client.auth.signOut();
-      state.session = null;
-      showOnly("login");
-      setLoginError("这个账号没有管理员权限。普通查看者请直接打开管理员发来的只读链接。");
-      return;
-    }
-
-    document.querySelectorAll(".admin-only").forEach((element) => {
-      element.classList.remove("hidden");
-    });
-    setOptionalText("account-role", "管理员");
-    $("account-role")?.classList.remove("readonly");
-    setOptionalText("account-email", state.session.user.email || "已登录账号");
-    setOptionalText("admin-email", state.session.user.email || "已登录账号");
-    setOptionalHidden("account-email", false);
-    setOptionalHidden("logout-button", false);
-    setOptionalText("ledger-list-title", "账本");
-    setOptionalText("ledger-list-description", "创建不同账本，分别管理成员余额。");
-    setOptionalText("ledger-empty-description", "在上方输入名称并创建第一个账本。");
-    setLoginError();
-    showOnly("app");
-    await showLedgerList();
-  }
-
-  async function enterSharedLedger(shareToken) {
-    if (!shareToken) {
-      showOnly("shareError");
-      return;
-    }
-
-    const { data, error } = await state.client.rpc("get_shared_ledger", {
-      p_share_token: shareToken
-    });
-    const ledger = data;
-    if (error || !ledger) {
-      showOnly("shareError");
-      return;
-    }
-
-    state.isAdmin = false;
-    state.shareToken = shareToken;
-    state.currentLedger = {
-      id: ledger.id,
-      name: ledger.name,
-      created_at: ledger.created_at
-    };
-    state.members = ledger.members || [];
-    state.transactions = ledger.transactions || [];
-    state.transactionsHasMore = false;
-    document.querySelectorAll(".admin-only").forEach((element) => {
-      element.classList.add("hidden");
-    });
-    setOptionalText("account-role", "只读分享");
-    $("account-role")?.classList.add("readonly");
-    setOptionalHidden("account-email", true);
-    setOptionalHidden("logout-button", true);
-    $("page-title").textContent = ledger.name;
-    $("ledger-title").textContent = ledger.name;
-    $("back-button").classList.add("hidden");
-    showLedgerView("detail");
-    showOnly("app");
-    setDetailStatus("", "ready");
-    renderMembers();
-    renderTransactions();
-  }
-
-  async function showAdminLogin() {
-    clearShareTokenFromUrl();
-    state.shareToken = null;
-    const { data, error } = await state.client.auth.getSession();
-    if (error) {
-      showOnly("login");
-      setLoginError(normalizeError(error));
-      return;
-    }
-
-    state.session = data.session;
-    if (!state.session) {
-      setLoginError();
-      showOnly("login");
-      return;
-    }
-
-    try {
-      await enterApp();
-    } catch (enterError) {
-      showOnly("login");
-      setLoginError(normalizeError(enterError));
-    }
-  }
-
-  async function handleLogin(event) {
-    event.preventDefault();
-    setLoginError();
-
-    const button = $("login-button");
-    setButtonBusy(button, true, "登录中…");
-
-    try {
-      const email = $("email").value.trim();
-      const password = $("password").value;
-      const { data, error } = await state.client.auth.signInWithPassword({ email, password });
-      if (error) throw error;
-
-      state.session = data.session;
-      clearShareTokenFromUrl();
-      await enterApp();
-      $("password").value = "";
-    } catch (error) {
-      setLoginError(normalizeError(error));
-    } finally {
-      setButtonBusy(button, false);
-    }
-  }
-
-  function setPasswordError(message = "") {
-    const error = $("password-error");
-    error.textContent = message;
-    error.classList.toggle("hidden", !message);
-  }
-
-  function setPasswordMutationPending(pending) {
-    state.passwordMutationPending = pending;
-    $("change-password-button").disabled = pending || state.detailMutationPending;
-    $("logout-button").disabled = pending || state.detailMutationPending;
-    $("password-close-button").disabled = pending;
-    $("password-cancel-button").disabled = pending;
-    $("current-password").disabled = pending;
-    $("new-password").disabled = pending;
-    $("confirm-password").disabled = pending;
-  }
-
-  function openPasswordDialog() {
-    if (!state.isAdmin || state.passwordMutationPending || state.detailMutationPending) return;
-    $("password-form").reset();
-    setPasswordError();
-    $("password-dialog").showModal();
-    window.setTimeout(() => $("current-password").focus(), 0);
-  }
-
-  function closePasswordDialog() {
-    if (state.passwordMutationPending) return;
-    $("password-form").reset();
-    setPasswordError();
-    $("password-dialog").close();
-  }
-
-  async function handlePasswordChange(event) {
-    event.preventDefault();
-    if (!state.isAdmin || state.passwordMutationPending || state.detailMutationPending) return;
-
-    const email = state.session?.user?.email;
-    const currentPassword = $("current-password").value;
-    const newPassword = $("new-password").value;
-    const confirmPassword = $("confirm-password").value;
-    setPasswordError();
-
-    if (!email || !currentPassword) {
-      setPasswordError("请输入当前密码。");
-      return;
-    }
-    if (newPassword.length < 12) {
-      setPasswordError("新密码至少需要 12 位。");
-      return;
-    }
-    if (newPassword !== confirmPassword) {
-      setPasswordError("两次输入的新密码不一致。");
-      return;
-    }
-    if (newPassword === currentPassword) {
-      setPasswordError("新密码不能与当前密码相同。");
-      return;
-    }
-
-    const button = $("password-submit-button");
-    setButtonBusy(button, true, "修改中…");
-    setPasswordMutationPending(true);
-    try {
-      const { data: loginData, error: loginError } = await state.client.auth.signInWithPassword({
-        email,
-        password: currentPassword
-      });
-      if (loginError) {
-        if (loginError.message?.includes("Invalid login credentials")) {
-          setPasswordError("当前密码不正确。");
-          return;
-        }
-        throw loginError;
-      }
-
-      state.session = loginData.session;
-      const { error: updateError } = await state.client.auth.updateUser({
-        password: newPassword
-      });
-      if (updateError) throw updateError;
-
-      $("password-form").reset();
-      $("password-dialog").close();
-      showToast("密码已修改。下次登录请使用新密码。", "success");
-    } catch (error) {
-      setPasswordError(normalizeError(error));
-    } finally {
-      setButtonBusy(button, false);
-      setPasswordMutationPending(false);
-    }
-  }
-
-  async function handleLogout() {
-    await state.client.auth.signOut();
-    state.session = null;
-    state.isAdmin = false;
-    state.shareToken = null;
-    state.currentLedger = null;
-    state.members = [];
-    state.transactions = [];
-    state.transactionsHasMore = false;
-    state.detailRequestId += 1;
-    state.detailReady = false;
-    state.detailMutationPending = false;
-    state.passwordMutationPending = false;
-    state.pendingMember = null;
-    state.deletingMember = null;
-    setLoginError();
-    showOnly("login");
   }
 
   function renderLedgers(ledgers) {
@@ -501,13 +171,9 @@
       const openButton = createTextElement("button", "primary", "进入账本");
       openButton.type = "button";
       openButton.addEventListener("click", () => openLedger(ledger));
-      const shareButton = createTextElement("button", "ghost", "复制只读链接");
-      shareButton.type = "button";
-      shareButton.addEventListener("click", () => copyShareLink(ledger));
-
       const actions = document.createElement("div");
       actions.className = "ledger-card-actions";
-      actions.append(openButton, shareButton);
+      actions.append(openButton);
 
       const textGroup = document.createElement("div");
       textGroup.append(title, meta);
@@ -516,20 +182,9 @@
     });
   }
 
-  async function fetchLedgers() {
-    const { data, error } = await state.client
-      .from("ledgers")
-      .select("id,name,share_token,created_at")
-      .is("deleted_at", null)
-      .order("created_at", { ascending: true });
-
-    if (error) throw error;
-    return data || [];
-  }
-
   async function refreshLedgerList() {
     const requestId = ++state.ledgerListRequestId;
-    const ledgers = await fetchLedgers();
+    const { ledgers } = await store.listLedgers();
     if (requestId !== state.ledgerListRequestId) return false;
     renderLedgers(ledgers);
     return true;
@@ -558,16 +213,17 @@
 
   async function handleCreateLedger(event) {
     event.preventDefault();
-    if (!state.isAdmin) return;
+    if (state.createPending || state.dataPending) return;
     const form = event.currentTarget;
     const button = form.querySelector("button[type='submit']");
     const name = $("ledger-name").value.trim();
     if (!name) return;
 
+    state.createPending = true;
+    $("data-menu-button").disabled = true;
     setButtonBusy(button, true, "创建中…");
     try {
-      const { error } = await state.client.rpc("create_ledger", { p_name: name });
-      if (error) throw error;
+      await store.createLedger({ name });
       $("ledger-name").value = "";
       try {
         await refreshLedgerList();
@@ -578,6 +234,8 @@
     } catch (error) {
       showToast(normalizeError(error), "error");
     } finally {
+      state.createPending = false;
+      $("data-menu-button").disabled = false;
       setButtonBusy(button, false);
     }
   }
@@ -599,7 +257,7 @@
   }
 
   function openRenameLedgerDialog() {
-    if (!state.isAdmin || !state.currentLedger || !state.detailReady || state.detailMutationPending) return;
+    if (!state.currentLedger || !state.detailReady || state.detailMutationPending) return;
     $("rename-ledger-current-name").textContent = state.currentLedger.name;
     $("rename-ledger-name").value = state.currentLedger.name;
     setRenameLedgerError();
@@ -617,7 +275,7 @@
 
   async function handleRenameLedger(event) {
     event.preventDefault();
-    if (!state.isAdmin || !state.currentLedger || !state.detailReady || state.detailMutationPending) return;
+    if (!state.currentLedger || !state.detailReady || state.detailMutationPending) return;
     const ledgerId = state.currentLedger.id;
     const newName = $("rename-ledger-name").value.trim();
     if (!newName || newName.length > 60) {
@@ -638,19 +296,15 @@
     $("rename-ledger-cancel-button").disabled = true;
     setRenameLedgerError();
     try {
-      const { data, error } = await state.client.rpc("rename_ledger", {
-        p_ledger_id: ledgerId,
-        p_name: newName
-      });
-      if (error) throw error;
+      const { ledger } = await store.renameLedger({ ledgerId, name: newName });
 
       if (state.currentLedger?.id === ledgerId) {
-        const savedName = data || newName;
+        const savedName = ledger.name;
         state.currentLedger.name = savedName;
         $("page-title").textContent = savedName;
         $("ledger-title").textContent = savedName;
         $("rename-ledger-dialog").close();
-        showToast("账本名称已修改。现有只读链接仍然有效。", "success");
+        showToast("账本名称已修改。", "success");
       }
     } catch (error) {
       setRenameLedgerError(normalizeError(error));
@@ -665,6 +319,7 @@
   }
 
   async function openLedger(ledger) {
+    if (state.createPending || state.dataPending) return;
     state.currentLedger = ledger;
     state.members = [];
     state.transactions = [];
@@ -675,7 +330,6 @@
     $("member-balance").value = "0";
     $("page-title").textContent = ledger.name;
     $("ledger-title").textContent = ledger.name;
-    $("back-button").classList.toggle("hidden", Boolean(state.shareToken));
     showLedgerView("detail");
     renderMembers();
     renderTransactions();
@@ -698,19 +352,12 @@
       const name = createTextElement("span", "member-name", member.name);
       nameWrap.append(rank, name);
 
-      const balance = createTextElement("div", "member-balance", formatMoney(member.balance));
-      if (Number(member.balance) < 0) balance.classList.add("negative");
-
-      row.append(nameWrap, balance);
-      if (state.isAdmin) {
-        const adjustButton = createTextElement("button", "ghost", "调整余额");
-        adjustButton.type = "button";
-        adjustButton.disabled = !state.detailReady || state.detailMutationPending;
-        adjustButton.addEventListener("click", () => openAdjustDialog(member));
-        row.append(adjustButton);
-      } else {
-        row.classList.add("readonly");
-      }
+      const balance = createTextElement("div", "member-balance", formatMoney(member.balance_cents));
+      const adjustButton = createTextElement("button", "ghost", "调整余额");
+      adjustButton.type = "button";
+      adjustButton.disabled = !state.detailReady || state.detailMutationPending;
+      adjustButton.addEventListener("click", () => openAdjustDialog(member));
+      row.append(nameWrap, balance, adjustButton);
       list.append(row);
     });
   }
@@ -723,13 +370,13 @@
 
     state.transactions.forEach((tx) => {
       const row = document.createElement("tr");
-      const amount = Number(tx.amount);
+      const amount = tx.amount_cents;
       const values = [
         formatDate(tx.created_at),
         tx.member_name,
         formatSignedAmount(amount),
-        formatMoney(tx.balance_before, false),
-        formatMoney(tx.balance_after, false),
+        formatMoney(tx.balance_before_cents, false),
+        formatMoney(tx.balance_after_cents, false),
         tx.note || "—"
       ];
 
@@ -745,34 +392,15 @@
     });
   }
 
-  async function fetchMembers(ledgerId) {
-    const { data, error } = await state.client
-      .from("members")
-      .select("id,ledger_id,name,balance,created_at")
-      .eq("ledger_id", ledgerId)
-      .order("balance", { ascending: false })
-      .order("created_at", { ascending: true });
-
-    if (error) throw error;
-    return data || [];
-  }
-
-  async function fetchTransactions(ledgerId, beforeId = null) {
-    let query = state.client
-      .from("transactions")
-      .select("id,member_name,amount,balance_before,balance_after,note,created_at")
-      .eq("ledger_id", ledgerId)
-      .order("id", { ascending: false })
-      .limit(TRANSACTION_PAGE_SIZE + 1);
-
-    if (beforeId !== null) query = query.lt("id", beforeId);
-    const { data, error } = await query;
-
-    if (error) throw error;
-    const rows = data || [];
+  async function fetchTransactions(ledgerId, beforeId) {
+    const { transactions } = await store.listTransactions({
+      ledgerId,
+      beforeId,
+      limit: TRANSACTION_PAGE_SIZE + 1
+    });
     return {
-      items: rows.slice(0, TRANSACTION_PAGE_SIZE),
-      hasMore: rows.length > TRANSACTION_PAGE_SIZE
+      items: transactions.slice(0, TRANSACTION_PAGE_SIZE),
+      hasMore: transactions.length > TRANSACTION_PAGE_SIZE
     };
   }
 
@@ -783,8 +411,8 @@
     const requestId = ++state.detailRequestId;
     setDetailStatus("正在加载账本数据…");
     try {
-      const [members, transactionPage] = await Promise.all([
-        fetchMembers(ledgerId),
+      const [{ members }, transactionPage] = await Promise.all([
+        store.listMembers({ ledgerId }),
         fetchTransactions(ledgerId)
       ]);
 
@@ -807,10 +435,11 @@
 
   async function handleLoadMoreTransactions() {
     const ledgerId = state.currentLedger?.id;
-    if (!ledgerId || !state.detailReady || state.detailMutationPending || !state.transactionsHasMore) return;
+    const button = $("load-more-transactions-button");
+    if (!ledgerId || !state.detailReady || state.detailMutationPending ||
+        !state.transactionsHasMore || button.disabled) return;
 
     const requestId = state.detailRequestId;
-    const button = $("load-more-transactions-button");
     setButtonBusy(button, true, "加载中…");
     syncDetailControls();
 
@@ -839,24 +468,23 @@
 
   function openAddMemberConfirmation(event) {
     event.preventDefault();
-    if (!state.isAdmin || !state.currentLedger || !state.detailReady || state.detailMutationPending) return;
+    if (!state.currentLedger || !state.detailReady || state.detailMutationPending) return;
 
     const name = $("member-name").value.trim();
-    const initialBalance = Number($("member-balance").value);
-    if (!name || !Number.isFinite(initialBalance)) return;
-    if (initialBalance < 0) {
-      showToast("初始余额不能小于 0。", "error");
+    const initialCents = parseCents($("member-balance").value);
+    if (!name) return;
+    if (initialCents === null) {
+      showToast("请输入有效的初始余额，最多保留两位小数。", "error");
       return;
     }
 
     state.pendingMember = {
       ledgerId: state.currentLedger.id,
       name,
-      initialBalance
+      initialCents
     };
     $("confirm-member-name").textContent = name;
-    $("confirm-member-balance").textContent = formatMoney(initialBalance);
-    $("confirm-member-balance").classList.toggle("negative", initialBalance < 0);
+    $("confirm-member-balance").textContent = formatMoney(initialCents);
     setAddMemberConfirmError();
     $("add-member-dialog").showModal();
   }
@@ -872,7 +500,6 @@
     event.preventDefault();
     const pendingMember = state.pendingMember;
     if (
-      !state.isAdmin ||
       !pendingMember ||
       !state.currentLedger ||
       pendingMember.ledgerId !== state.currentLedger.id ||
@@ -880,7 +507,7 @@
       state.detailMutationPending
     ) return;
 
-    const { ledgerId, name, initialBalance } = pendingMember;
+    const { ledgerId, name, initialCents } = pendingMember;
     const button = $("add-member-confirm-submit-button");
 
     setButtonBusy(button, true, "添加中…");
@@ -889,12 +516,7 @@
     $("add-member-confirm-cancel-button").disabled = true;
     setAddMemberConfirmError();
     try {
-      const { error } = await state.client.rpc("add_member", {
-        p_ledger_id: ledgerId,
-        p_name: name,
-        p_initial_balance: initialBalance
-      });
-      if (error) throw error;
+      await store.addMember({ ledgerId, name, initialCents });
 
       if (state.currentLedger?.id === ledgerId) {
         $("member-name").value = "";
@@ -917,91 +539,90 @@
   }
 
   function openAdjustDialog(member) {
-    if (!state.isAdmin || !state.detailReady || state.detailMutationPending || member.ledger_id !== state.currentLedger?.id) return;
+    if (!state.detailReady || state.detailMutationPending || member.ledger_id !== state.currentLedger?.id) return;
     state.adjustingMember = member;
     $("adjust-member-name").textContent = member.name;
-    $("adjust-current-balance").textContent = formatMoney(member.balance);
+    $("adjust-current-balance").textContent = formatMoney(member.balance_cents);
     $("adjust-direction").value = "subtract";
     $("adjust-amount").value = "";
     $("adjust-note").value = "";
+    setFormError("adjust-error");
     updateAdjustPreview();
     $("adjust-dialog").showModal();
     window.setTimeout(() => $("adjust-amount").focus(), 0);
   }
 
   function closeAdjustDialog() {
+    if (state.detailMutationPending) return;
     state.adjustingMember = null;
     $("adjust-dialog").close();
+  }
+
+  function setAdjustFieldsDisabled(disabled) {
+    [
+      "adjust-close-button", "adjust-cancel-button", "adjust-direction", "adjust-amount", "adjust-note"
+    ].forEach((id) => { $(id).disabled = disabled; });
+  }
+
+  function readAdjustment(member) {
+    const magnitude = parseCents($("adjust-amount").value);
+    if (magnitude === null || magnitude === 0) return null;
+    const amountCents = $("adjust-direction").value === "add" ? magnitude : -magnitude;
+    return { amountCents, nextBalance: member.balance_cents + amountCents };
   }
 
   function updateAdjustPreview() {
     const preview = $("adjust-next-balance");
     const container = preview.closest(".adjust-preview");
-    const amountInput = $("adjust-amount");
     const submitButton = $("adjust-submit-button");
-    const rawAmount = amountInput.value;
-    const magnitude = Number(rawAmount);
-    const isAddition = $("adjust-direction").value === "add";
-    const amount = isAddition ? magnitude : -magnitude;
-
-    if (isAddition || !state.adjustingMember) {
-      amountInput.removeAttribute("max");
-    } else {
-      amountInput.max = String(Math.max(Number(state.adjustingMember.balance), 0));
-    }
-
-    if (!state.adjustingMember || rawAmount === "" || !Number.isFinite(magnitude) || magnitude <= 0) {
-      preview.textContent = "—";
-      container.classList.remove("negative");
-      submitButton.disabled = true;
-      return;
-    }
-
-    const nextBalance = Number(state.adjustingMember.balance) + amount;
-    if (nextBalance < 0) {
-      preview.textContent = "无法保存：余额不能低于 ¥0.00";
-      container.classList.add("negative");
-      submitButton.disabled = true;
-      return;
-    }
-
-    preview.textContent = `${formatMoney(nextBalance)}（${formatSignedAmount(amount)}）`;
+    const adjustment = state.adjustingMember && readAdjustment(state.adjustingMember);
     container.classList.remove("negative");
-    submitButton.disabled = state.detailMutationPending || submitButton.dataset.busy === "true";
+    submitButton.disabled = true;
+
+    if (!adjustment) {
+      preview.textContent = $("adjust-amount").value
+        ? "请输入大于 0 的金额，最多保留两位小数。"
+        : "—";
+      return;
+    }
+
+    const { amountCents, nextBalance } = adjustment;
+    if (nextBalance < 0 || nextBalance > MAX_CENTS) {
+      preview.textContent = nextBalance < 0
+        ? "无法保存，余额不能低于 ¥0.00"
+        : `无法保存，余额不能超过 ${formatMoney(MAX_CENTS)}`;
+      container.classList.add("negative");
+      return;
+    }
+
+    preview.textContent = `${formatMoney(nextBalance)}（${formatSignedAmount(amountCents)}）`;
+    submitButton.disabled = state.detailMutationPending;
   }
 
   async function handleAdjustBalance(event) {
     event.preventDefault();
     const member = state.adjustingMember;
-    if (!state.isAdmin || !member || !state.detailReady || state.detailMutationPending) return;
+    if (!member || !state.detailReady || state.detailMutationPending) return;
     const ledgerId = member.ledger_id;
 
-    const magnitude = Number($("adjust-amount").value);
-    const amount = $("adjust-direction").value === "add" ? magnitude : -magnitude;
-    const note = $("adjust-note").value.trim();
-    if (!Number.isFinite(magnitude) || magnitude <= 0) {
-      showToast("金额必须是大于 0 的数字。", "error");
-      return;
-    }
-    if (Number(member.balance) + amount < 0) {
-      showToast("余额不能小于 0，扣减金额不能超过当前余额。", "error");
+    const adjustment = readAdjustment(member);
+    if (!adjustment || adjustment.nextBalance < 0 || adjustment.nextBalance > MAX_CENTS) {
       updateAdjustPreview();
       return;
     }
+    const { amountCents } = adjustment;
+    const note = $("adjust-note").value.trim();
 
     const button = $("adjust-submit-button");
     setButtonBusy(button, true, "保存中…");
     setDetailMutationPending(true);
+    setAdjustFieldsDisabled(true);
+    setFormError("adjust-error");
     try {
-      const { error } = await state.client.rpc("adjust_balance", {
-        p_member_id: member.id,
-        p_amount: amount,
-        p_note: note
-      });
-      if (error) throw error;
+      await store.adjustBalance({ ledgerId, memberId: member.id, amountCents, note });
 
       if (state.currentLedger?.id === ledgerId) {
-        if (state.adjustingMember?.id === member.id) closeAdjustDialog();
+        if (state.adjustingMember?.id === member.id) $("adjust-dialog").close();
         const refreshed = await refreshLedgerDetail();
         if (state.currentLedger?.id === ledgerId && refreshed !== null) {
           showToast(
@@ -1011,9 +632,10 @@
         }
       }
     } catch (error) {
-      showToast(normalizeError(error), "error");
+      setFormError("adjust-error", normalizeError(error));
     } finally {
       setButtonBusy(button, false);
+      setAdjustFieldsDisabled(false);
       setDetailMutationPending(false);
       if ($("adjust-dialog").open) updateAdjustPreview();
     }
@@ -1035,8 +657,7 @@
     const confirmInput = $("delete-member-confirm-name");
     state.deletingMember = member;
     $("delete-member-name").textContent = member?.name || "—";
-    $("delete-member-balance").textContent = member ? formatMoney(member.balance) : "—";
-    $("delete-member-balance").classList.toggle("negative", Number(member?.balance) < 0);
+    $("delete-member-balance").textContent = member ? formatMoney(member.balance_cents) : "—";
     confirmInput.disabled = !member || state.detailMutationPending;
     confirmInput.placeholder = member?.name || "请先选择用户";
     $("delete-member-submit-button").disabled =
@@ -1051,7 +672,7 @@
   }
 
   function openDeleteMemberDialog() {
-    if (!state.isAdmin || !state.currentLedger || !state.detailReady || state.detailMutationPending) return;
+    if (!state.currentLedger || !state.detailReady || state.detailMutationPending) return;
     if (state.members.length === 0) {
       showToast("当前账本没有可删除的用户。", "error");
       return;
@@ -1068,7 +689,7 @@
     state.members.forEach((member) => {
       const option = document.createElement("option");
       option.value = String(member.id);
-      option.textContent = `${member.name}（${formatMoney(member.balance)}）`;
+      option.textContent = `${member.name}（${formatMoney(member.balance_cents)}）`;
       select.append(option);
     });
 
@@ -1091,7 +712,7 @@
   async function handleDeleteMember(event) {
     event.preventDefault();
     const member = getSelectedDeleteMember();
-    if (!state.isAdmin || !member || !state.currentLedger || !state.detailReady || state.detailMutationPending) return;
+    if (!member || !state.currentLedger || !state.detailReady || state.detailMutationPending) return;
     const ledgerId = state.currentLedger.id;
     const confirmName = $("delete-member-confirm-name").value;
     if (member.ledger_id !== ledgerId || confirmName !== member.name) {
@@ -1109,11 +730,7 @@
     $("delete-member-cancel-button").disabled = true;
     setDeleteMemberError();
     try {
-      const { error } = await state.client.rpc("delete_member", {
-        p_member_id: member.id,
-        p_confirm_name: confirmName
-      });
-      if (error) throw error;
+      await store.deleteMember({ ledgerId, memberId: member.id, name: confirmName });
 
       if (state.currentLedger?.id === ledgerId) {
         state.deletingMember = null;
@@ -1148,10 +765,11 @@
   }
 
   function openDeleteDialog() {
-    if (!state.isAdmin || !state.currentLedger || !state.detailReady || state.detailMutationPending) return;
+    if (!state.currentLedger || !state.detailReady || state.detailMutationPending) return;
     $("delete-ledger-name").textContent = state.currentLedger.name;
     $("delete-confirm-name").value = "";
     $("delete-confirm-name").placeholder = state.currentLedger.name;
+    setFormError("delete-error");
     updateDeleteConfirmation();
     $("delete-dialog").showModal();
     window.setTimeout(() => $("delete-confirm-name").focus(), 0);
@@ -1164,11 +782,11 @@
 
   async function handleDeleteLedger(event) {
     event.preventDefault();
-    if (!state.isAdmin || !state.currentLedger || !state.detailReady || state.detailMutationPending) return;
+    if (!state.currentLedger || !state.detailReady || state.detailMutationPending) return;
     const ledgerId = state.currentLedger.id;
     const name = state.currentLedger.name;
     if ($("delete-confirm-name").value !== name) {
-      showToast("请输入完整且完全一致的账本名称。", "error");
+      setFormError("delete-error", "请输入完整且完全一致的账本名称。");
       updateDeleteConfirmation();
       return;
     }
@@ -1178,43 +796,28 @@
     setDetailMutationPending(true);
     $("delete-close-button").disabled = true;
     $("delete-cancel-button").disabled = true;
+    $("delete-confirm-name").disabled = true;
+    setFormError("delete-error");
     try {
-      const { error } = await state.client.rpc("delete_ledger", {
-        p_ledger_id: ledgerId
-      });
-      if (error) throw error;
+      await store.deleteLedger({ ledgerId, name });
 
       if (state.currentLedger?.id === ledgerId) {
         $("delete-dialog").close();
         const refreshed = await showLedgerList({ force: true });
-        showToast(refreshed ? "账本已删除。" : "账本已删除，但列表刷新失败，请刷新页面。", refreshed ? "success" : "error");
+        showToast(refreshed ? "账本已删除。" : "账本已删除，但列表刷新失败，请重新打开应用。", refreshed ? "success" : "error");
       } else if (!state.currentLedger) {
         await refreshLedgerList();
       }
     } catch (error) {
-      showToast(normalizeError(error), "error");
+      setFormError("delete-error", normalizeError(error));
     } finally {
       setButtonBusy(button, false);
       $("delete-close-button").disabled = false;
       $("delete-cancel-button").disabled = false;
+      $("delete-confirm-name").disabled = false;
       setDetailMutationPending(false);
       updateDeleteConfirmation();
     }
-  }
-
-  async function copyShareLink(ledger, successMessage = "只读链接已复制。") {
-    if (!state.isAdmin || !ledger?.share_token) return;
-    const shareUrl = buildShareUrl(ledger);
-    try {
-      await navigator.clipboard.writeText(shareUrl);
-      showToast(successMessage, "success");
-    } catch {
-      window.prompt("浏览器没有允许自动复制，请手动复制这个只读链接：", shareUrl);
-    }
-  }
-
-  function handleCopyShareLink() {
-    if (state.currentLedger) copyShareLink(state.currentLedger);
   }
 
   async function handleCopySummary() {
@@ -1222,37 +825,147 @@
 
     const lines = ["本群账单列表汇总："];
     state.members.forEach((member) => {
-      lines.push(`${member.name}账单汇总：${formatSummaryAmount(member.balance)}`);
+      lines.push(`${member.name}账单汇总：${formatSummaryAmount(member.balance_cents)}`);
     });
     lines.push("======");
     lines.push(`总账单汇总：${formatSummaryAmount(totalBalance())}`);
 
     try {
-      await navigator.clipboard.writeText(lines.join("\n"));
+      await store.copyText({ text: lines.join("\n") });
       showToast("汇总已复制到剪贴板。", "success");
-    } catch {
-      window.prompt("浏览器没有允许自动复制，请选中下面的文字后手动复制：", lines.join("\n"));
+    } catch (error) {
+      showToast(normalizeError(error), "error");
+    }
+  }
+
+  function setDataStatus(message = "", error = false) {
+    const status = $("data-status");
+    status.textContent = message;
+    status.classList.toggle("hidden", !message);
+    status.classList.toggle("form-error", error);
+  }
+
+  function showImportConfirmation(confirming) {
+    $("data-options").classList.toggle("hidden", confirming);
+    $("backup-import-confirmation").classList.toggle("hidden", !confirming);
+    setDataStatus();
+    const focusButton = confirming ? "backup-import-cancel-button" : "backup-import-button";
+    $(focusButton).focus();
+  }
+
+  function openDataDialog() {
+    if (state.createPending || state.detailMutationPending || state.dataPending) return;
+    $("transactions-export-option").classList.toggle("hidden", !state.currentLedger);
+    showImportConfirmation(false);
+    $("data-dialog").showModal();
+  }
+
+  async function runDataOperation(button, busyText, operation) {
+    if (state.dataPending) return;
+    state.dataPending = true;
+    setDataStatus();
+    const buttons = $("data-dialog").querySelectorAll("button");
+    buttons.forEach((control) => { control.disabled = true; });
+    setButtonBusy(button, true, busyText);
+    try {
+      await operation();
+    } catch (error) {
+      setDataStatus(normalizeError(error), true);
+    } finally {
+      state.dataPending = false;
+      setButtonBusy(button, false);
+      buttons.forEach((control) => { control.disabled = false; });
+    }
+  }
+
+  async function handleBackupExport(event) {
+    await runDataOperation(event.currentTarget, "正在保存备份…", async () => {
+      const result = await store.exportBackup();
+      if (!result.cancelled) setDataStatus("JSON 备份已保存。");
+    });
+  }
+
+  async function handleTransactionsExport(event) {
+    const ledgerId = state.currentLedger?.id;
+    if (!ledgerId) return;
+    await runDataOperation(event.currentTarget, "正在导出流水…", async () => {
+      const result = await store.exportTransactions({ ledgerId });
+      if (!result.cancelled) setDataStatus("CSV 流水已导出。");
+    });
+  }
+
+  async function handleBackupImport(event) {
+    await runDataOperation(event.currentTarget, "正在恢复账本…", async () => {
+      const result = await store.importBackup();
+      if (result.cancelled) return;
+
+      $("ledger-name").value = "";
+      const refreshed = await showLedgerList({ force: true });
+      $("data-dialog").close();
+      showToast(
+        refreshed
+          ? `备份已恢复，共 ${result.ledgers} 个账本、${result.members} 位用户、${result.transactions} 条记录。`
+          : "备份已恢复，但列表刷新失败，请重新打开应用。",
+        refreshed ? "success" : "error"
+      );
+    });
+  }
+
+  function handleNativeBack(event) {
+    if (state.detailMutationPending || state.createPending || state.dataPending) {
+      event.preventDefault();
+      return;
+    }
+    const dialog = document.querySelector("dialog[open]");
+    if (dialog) {
+      event.preventDefault();
+      if (dialog.dispatchEvent(new Event("cancel", { cancelable: true }))) dialog.close();
+      return;
+    }
+    const menu = document.querySelector(".actions-menu[open]");
+    if (menu) {
+      event.preventDefault();
+      menu.open = false;
+      menu.querySelector("summary").focus();
+      return;
+    }
+    if (state.currentLedger) {
+      event.preventDefault();
+      showLedgerList();
+    }
+  }
+
+  async function openDatabase() {
+    const status = $("startup-status");
+    const retry = $("startup-retry-button");
+    retry.classList.add("hidden");
+    status.textContent = "正在打开本地账本…";
+    try {
+      if (!store) throw new Error("请在 TennisLedger Android 应用中打开本地账本。");
+      await refreshLedgerList();
+      views.app.classList.remove("hidden");
+      $("startup-view").classList.add("hidden");
+    } catch (error) {
+      status.textContent = `无法打开本地账本。 ${normalizeError(error)}`;
+      retry.classList.remove("hidden");
     }
   }
 
   function bindEvents() {
-    $("login-form").addEventListener("submit", handleLogin);
-    $("logout-button").addEventListener("click", handleLogout);
-    $("change-password-button").addEventListener("click", openPasswordDialog);
-    $("password-form").addEventListener("submit", handlePasswordChange);
-    $("password-close-button").addEventListener("click", closePasswordDialog);
-    $("password-cancel-button").addEventListener("click", closePasswordDialog);
-    $("password-dialog").addEventListener("cancel", (event) => {
-      if (state.passwordMutationPending) event.preventDefault();
+    document.addEventListener("tennisledger-native-back", handleNativeBack);
+    $("startup-retry-button").addEventListener("click", openDatabase);
+    $("data-menu-button").addEventListener("click", openDataDialog);
+    $("data-close-button").addEventListener("click", () => $("data-dialog").close());
+    $("data-dialog").addEventListener("cancel", (event) => {
+      if (state.dataPending) event.preventDefault();
     });
-    $("password-dialog").addEventListener("close", () => {
-      if (!state.passwordMutationPending) {
-        $("password-form").reset();
-        setPasswordError();
-      }
-    });
+    $("backup-export-button").addEventListener("click", handleBackupExport);
+    $("backup-import-button").addEventListener("click", () => showImportConfirmation(true));
+    $("backup-import-cancel-button").addEventListener("click", () => showImportConfirmation(false));
+    $("backup-import-confirm-button").addEventListener("click", handleBackupImport);
+    $("transactions-export-button").addEventListener("click", handleTransactionsExport);
     $("create-ledger-form").addEventListener("submit", handleCreateLedger);
-    $("back-button").addEventListener("click", showLedgerList);
+    $("back-button").addEventListener("click", () => showLedgerList());
     $("rename-ledger-button").addEventListener("click", openRenameLedgerDialog);
     $("rename-ledger-form").addEventListener("submit", handleRenameLedger);
     $("rename-ledger-name").addEventListener("input", () => {
@@ -1308,91 +1021,30 @@
       }
     });
     $("copy-summary-button").addEventListener("click", handleCopySummary);
-    $("copy-share-link-button")?.addEventListener("click", handleCopyShareLink);
     $("load-more-transactions-button").addEventListener("click", handleLoadMoreTransactions);
     $("adjust-form").addEventListener("submit", handleAdjustBalance);
     $("adjust-direction").addEventListener("change", updateAdjustPreview);
     $("adjust-amount").addEventListener("input", updateAdjustPreview);
     $("adjust-close-button").addEventListener("click", closeAdjustDialog);
     $("adjust-cancel-button").addEventListener("click", closeAdjustDialog);
+    $("adjust-dialog").addEventListener("cancel", (event) => {
+      if (state.detailMutationPending) event.preventDefault();
+    });
     $("adjust-dialog").addEventListener("close", () => {
       state.adjustingMember = null;
     });
-    $("delete-form")?.addEventListener("submit", handleDeleteLedger);
-    $("delete-confirm-name")?.addEventListener("input", updateDeleteConfirmation);
-    $("delete-close-button")?.addEventListener("click", closeDeleteDialog);
-    $("delete-cancel-button")?.addEventListener("click", closeDeleteDialog);
-    $("delete-dialog")?.addEventListener("cancel", (event) => {
+    $("delete-form").addEventListener("submit", handleDeleteLedger);
+    $("delete-confirm-name").addEventListener("input", () => {
+      setFormError("delete-error");
+      updateDeleteConfirmation();
+    });
+    $("delete-close-button").addEventListener("click", closeDeleteDialog);
+    $("delete-cancel-button").addEventListener("click", closeDeleteDialog);
+    $("delete-dialog").addEventListener("cancel", (event) => {
       if (state.detailMutationPending) event.preventDefault();
     });
-    $("share-error-admin-button")?.addEventListener("click", showAdminLogin);
   }
 
-  async function init() {
-    bindEvents();
-
-    if (isPrivilegedKey()) {
-      showOnly("setup");
-      $("setup-view").querySelector(".muted").textContent =
-        "检测到 Secret / service_role 高权限密钥。请立即从 config.js 删除并在 Supabase 中轮换该密钥。";
-      return;
-    }
-
-    if (!isConfigured()) {
-      showOnly("setup");
-      return;
-    }
-
-    if (!window.supabase?.createClient) {
-      showOnly("setup");
-      $("setup-view").querySelector(".muted").textContent = "Supabase JS 加载失败，请检查网络后刷新页面。";
-      return;
-    }
-
-    state.client = window.supabase.createClient(
-      config.supabaseUrl,
-      config.supabasePublishableKey,
-      {
-        auth: {
-          persistSession: true,
-          autoRefreshToken: true,
-          detectSessionInUrl: false
-        }
-      }
-    );
-
-    const shareToken = getShareTokenFromUrl();
-    if (shareToken !== null) {
-      try {
-        await enterSharedLedger(shareToken);
-      } catch {
-        showOnly("shareError");
-      }
-      return;
-    }
-
-    const { data, error } = await state.client.auth.getSession();
-    if (error) {
-      showOnly("login");
-      setLoginError(normalizeError(error));
-      return;
-    }
-
-    state.session = data.session;
-    if (!state.session) {
-      showOnly("login");
-      return;
-    }
-
-    try {
-      await enterApp();
-    } catch (error) {
-      await state.client.auth.signOut();
-      state.session = null;
-      showOnly("login");
-      setLoginError(normalizeError(error));
-    }
-  }
-
-  init();
+  bindEvents();
+  openDatabase();
 })();

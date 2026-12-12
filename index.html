@@ -2,55 +2,20 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <meta name="color-scheme" content="light">
   <meta name="theme-color" content="#111827">
-  <meta name="robots" content="noindex,nofollow">
-  <meta name="referrer" content="no-referrer">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; style-src 'self'; connect-src 'self' https://*.supabase.co; img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'">
-  <title>TennisLedger · 共享账本</title>
-  <link rel="stylesheet" href="./styles.css?v=20260812-17">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'none'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>TennisLedger · 本地账本</title>
+  <link rel="stylesheet" href="./styles.css">
 </head>
 <body>
   <main class="shell">
-    <section id="setup-view" class="center-card hidden" aria-live="polite">
+    <section id="startup-view" class="center-card">
       <div class="brand-mark">TL</div>
       <h1>TennisLedger</h1>
-      <p class="muted">网页代码已部署，但还没有连接 Supabase。</p>
-      <div class="setup-box">
-        <strong>还差两步</strong>
-        <ol>
-          <li>在 Supabase SQL Editor 执行 <code>supabase/schema.sql</code>。</li>
-          <li>把 Project URL 和 Publishable Key 填入 <code>config.js</code>。</li>
-        </ol>
-      </div>
-      <p class="muted small">具体步骤见仓库 README。</p>
-    </section>
-
-    <section id="login-view" class="center-card hidden">
-      <div class="brand-mark">TL</div>
-      <h1>TennisLedger</h1>
-      <p class="muted">普通查看者使用专属链接，无需登录。这里仅供管理员登录管理。</p>
-
-      <form id="login-form" class="stack-form">
-        <label>
-          <span>管理员邮箱</span>
-          <input id="email" type="email" autocomplete="username" required placeholder="name@example.com">
-        </label>
-        <label>
-          <span>密码</span>
-          <input id="password" type="password" autocomplete="current-password" required placeholder="请输入密码">
-        </label>
-        <button id="login-button" class="primary full" type="submit">登录</button>
-      </form>
-      <p id="login-error" class="form-error hidden" role="alert"></p>
-    </section>
-
-    <section id="share-error-view" class="center-card hidden">
-      <div class="brand-mark">TL</div>
-      <h1>无法打开账本</h1>
-      <p id="share-error-message" class="muted">这个只读链接无效、已失效或账本已删除。</p>
-      <button id="share-error-admin-button" class="ghost full standalone-button" type="button">管理员登录</button>
+      <p id="startup-status" class="muted" role="status">正在打开本地账本…</p>
+      <button id="startup-retry-button" class="ghost full standalone-button hidden" type="button">重试</button>
     </section>
 
     <section id="app-view" class="hidden">
@@ -59,18 +24,13 @@
           <p class="eyebrow brand-eyebrow">TennisLedger</p>
 
           <div class="topbar-actions">
-            <span id="account-role" class="role-badge"></span>
-            <span id="account-email" class="account-email"></span>
-
-            <details class="admin-menu admin-only">
+            <details class="actions-menu">
               <summary aria-label="更多操作" title="更多操作">
                 <span aria-hidden="true">⋮</span>
               </summary>
-              <div class="admin-menu-popover">
-                <button id="rename-ledger-button" class="menu-action admin-only" type="button">修改账本名称</button>
-                <button id="change-password-button" class="menu-action admin-only" type="button">修改密码</button>
-                <div class="menu-separator"></div>
-                <button id="logout-button" class="menu-action danger-text" type="button">退出</button>
+              <div class="actions-menu-popover">
+                <button id="rename-ledger-button" class="menu-action" type="button">修改账本名称</button>
+                <button id="data-menu-button" class="menu-action" type="button">备份、导入与导出</button>
               </div>
             </details>
           </div>
@@ -87,7 +47,7 @@
             <h2 id="ledger-list-title">账本</h2>
             <p id="ledger-list-description" class="muted">创建不同账本，分别管理成员余额。</p>
           </div>
-          <form id="create-ledger-form" class="inline-form admin-only">
+          <form id="create-ledger-form" class="inline-form">
             <input id="ledger-name" maxlength="60" required placeholder="例如：账本1">
             <button class="primary" type="submit">新建账本</button>
           </form>
@@ -121,7 +81,6 @@
 
             <div class="summary-actions">
               <button id="copy-summary-button" class="compact-action" type="button">复制汇总</button>
-              <button id="copy-share-link-button" class="compact-action admin-only" type="button">复制只读链接</button>
             </div>
           </div>
         </div>
@@ -165,7 +124,7 @@
           <button id="load-more-transactions-button" class="ghost load-more hidden" type="button">加载更早记录</button>
         </div>
 
-        <div class="panel admin-only">
+        <div class="panel">
           <div class="panel-heading">
             <div>
               <h2>添加用户</h2>
@@ -179,13 +138,13 @@
             </label>
             <label>
               <span>初始余额</span>
-              <input id="member-balance" type="number" min="0" step="0.01" value="0" required inputmode="decimal">
+              <input id="member-balance" type="text" maxlength="18" value="0" required inputmode="decimal">
             </label>
             <button class="primary" type="submit">添加用户</button>
           </form>
         </div>
 
-        <details class="danger-zone admin-only">
+        <details class="danger-zone">
           <summary>危险操作</summary>
           <div class="danger-zone-content">
             <div>
@@ -236,8 +195,8 @@
 
         <label>
           <span>金额</span>
-          <input id="adjust-amount" type="number" min="0.01" step="0.01" required inputmode="decimal" placeholder="例如：500">
-          <small>只输入大于 0 的金额，不需要填写正负号。</small>
+          <input id="adjust-amount" type="text" maxlength="18" required inputmode="decimal" placeholder="例如：500">
+          <small>输入大于 0 的金额，最多两位小数。</small>
         </label>
       </div>
 
@@ -250,6 +209,8 @@
         <span>预计修改后</span>
         <strong id="adjust-next-balance">—</strong>
       </div>
+
+      <p id="adjust-error" class="form-error hidden" role="alert"></p>
 
       <div class="dialog-actions">
         <button id="adjust-cancel-button" class="ghost" type="button">取消</button>
@@ -276,7 +237,7 @@
       <label>
         <span>新名称</span>
         <input id="rename-ledger-name" maxlength="60" autocomplete="off" required>
-        <small>改名不会影响成员、余额、历史记录或现有只读链接。</small>
+        <small>成员、余额和历史记录将随账本保留。</small>
       </label>
 
       <p id="rename-ledger-error" class="form-error hidden" role="alert"></p>
@@ -299,14 +260,16 @@
       </div>
 
       <div class="delete-warning">
-        <strong>这会让账本「<span id="delete-ledger-name">—</span>」立即从所有页面消失。</strong>
-        <p>删除成员和历史记录无法从网页处恢复，如须恢复需要连续管理员。</p>
+        <strong>账本「<span id="delete-ledger-name">—</span>」将从列表中移除。</strong>
+        <p>用户和历史记录会保留在本地数据库及全量备份中。</p>
       </div>
 
       <label>
         <span>请输入完整账本名称以确认</span>
         <input id="delete-confirm-name" autocomplete="off" required>
       </label>
+
+      <p id="delete-error" class="form-error hidden" role="alert"></p>
 
       <div class="dialog-actions">
         <button id="delete-cancel-button" class="ghost" type="button">取消</button>
@@ -360,39 +323,37 @@
     </form>
   </dialog>
 
-  <dialog id="password-dialog">
-    <form id="password-form" class="dialog-card">
+  <dialog id="data-dialog" aria-labelledby="data-title">
+    <div class="dialog-card">
       <div class="dialog-heading">
-        <div>
-          <p class="eyebrow">账号安全</p>
-          <h2>修改管理员密码</h2>
+        <h2 id="data-title">备份、导入与导出</h2>
+        <button id="data-close-button" class="icon-button" type="button" aria-label="关闭">×</button>
+      </div>
+
+      <div id="data-options" class="data-options">
+        <div class="data-option">
+          <button id="backup-export-button" class="ghost" type="button">保存备份（JSON）</button>
+          <p class="muted small">备份整个账本数据库，包括余额、历史记录及已删除项目。</p>
         </div>
-        <button id="password-close-button" class="icon-button" type="button" aria-label="关闭">×</button>
+        <div class="data-option">
+          <button id="backup-import-button" class="ghost" type="button">导入备份（JSON）</button>
+          <p class="muted small">从文件恢复账本数据。</p>
+        </div>
+        <div id="transactions-export-option" class="data-option hidden">
+          <button id="transactions-export-button" class="ghost" type="button">导出当前账本流水（CSV）</button>
+          <p class="muted small">导出当前账本的全部流水，可用表格软件查看。</p>
+        </div>
       </div>
 
-      <label>
-        <span>当前密码</span>
-        <input id="current-password" type="password" autocomplete="current-password" required>
-      </label>
-
-      <label>
-        <span>新密码</span>
-        <input id="new-password" type="password" autocomplete="new-password" minlength="12" required>
-        <small>至少 12 位，建议使用密码管理器生成并保存。</small>
-      </label>
-
-      <label>
-        <span>确认新密码</span>
-        <input id="confirm-password" type="password" autocomplete="new-password" minlength="12" required>
-      </label>
-
-      <p id="password-error" class="form-error hidden" role="alert"></p>
-
-      <div class="dialog-actions">
-        <button id="password-cancel-button" class="ghost" type="button">取消</button>
-        <button id="password-submit-button" class="primary" type="submit">确认修改</button>
+      <div id="backup-import-confirmation" class="data-options hidden">
+        <p class="delete-warning">导入成功后，备份中的数据将替换设备上的全部账本。若需要保留现有数据，请先保存备份。</p>
+        <div class="dialog-actions">
+          <button id="backup-import-cancel-button" class="ghost" type="button">返回</button>
+          <button id="backup-import-confirm-button" class="danger" type="button">选择文件并恢复</button>
+        </div>
       </div>
-    </form>
+      <p id="data-status" class="data-status hidden" role="status"></p>
+    </div>
   </dialog>
 
   <dialog id="add-member-dialog">
@@ -426,9 +387,7 @@
     </form>
   </dialog>
 
-  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.110.8"></script>
-  <script src="./config.js?v=20260812-17"></script>
-  <script src="./app.js?v=20260812-17"></script>
-  <script src="./ui.js?v=20260812-17"></script>
+  <script src="./app.js"></script>
+  <script src="./ui.js"></script>
 </body>
 </html>

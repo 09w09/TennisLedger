@@ -22,9 +22,10 @@ button { cursor: pointer; }
 button:disabled { cursor: not-allowed; opacity: 0.58; }
 
 .shell {
-  width: min(1120px, calc(100% - 32px));
+  width: min(1152px, 100%);
+  padding-inline: calc(16px + env(safe-area-inset-left)) calc(16px + env(safe-area-inset-right));
   margin: 0 auto;
-  padding: 28px 0 64px;
+  padding-block: calc(28px + env(safe-area-inset-top)) calc(64px + env(safe-area-inset-bottom));
 }
 
 .hidden { display: none !important; }
@@ -98,7 +99,7 @@ button {
 .full { width: 100%; }
 .standalone-button { margin-top: 22px; }
 
-/* Login / setup */
+/* Startup */
 
 .center-card {
   width: min(460px, 100%);
@@ -123,24 +124,6 @@ button {
   background: #111827;
   font-weight: 900;
   letter-spacing: -0.04em;
-}
-
-.setup-box {
-  margin-top: 22px;
-  padding: 16px 18px;
-  border: 1px solid #d1d5db;
-  border-radius: 12px;
-  background: #f9fafb;
-}
-
-.setup-box ol { margin: 10px 0 0; padding-left: 20px; }
-.setup-box li + li { margin-top: 8px; }
-.setup-box code { font-size: 12px; }
-
-.stack-form {
-  display: grid;
-  gap: 16px;
-  margin-top: 26px;
 }
 
 .form-error {
@@ -179,36 +162,10 @@ button {
 
 .topbar-actions {
   display: grid;
-  grid-template-columns: auto minmax(0, auto) auto;
   align-items: center;
   justify-content: end;
   gap: 8px;
   min-width: 0;
-}
-
-.account-email {
-  min-width: 0;
-  max-width: 260px;
-  overflow: hidden;
-  color: #6b7280;
-  font-size: 13px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.role-badge {
-  flex: 0 0 auto;
-  padding: 4px 8px;
-  border-radius: 999px;
-  color: #065f46;
-  background: #d1fae5;
-  font-size: 12px;
-  font-weight: 800;
-}
-
-/* 分享页不显示角色标签。 */
-.role-badge.readonly {
-  display: none;
 }
 
 /* 详情页的账本名称只在账本卡片中出现一次。 */
@@ -218,12 +175,12 @@ button {
 
 /* Native <details> more-actions menu */
 
-.admin-menu {
+.actions-menu {
   position: relative;
   flex: 0 0 auto;
 }
 
-.admin-menu > summary {
+.actions-menu > summary {
   display: grid;
   place-items: center;
   width: 38px;
@@ -237,21 +194,21 @@ button {
   user-select: none;
 }
 
-.admin-menu > summary::-webkit-details-marker { display: none; }
+.actions-menu > summary::-webkit-details-marker { display: none; }
 
-.admin-menu > summary > span {
+.actions-menu > summary > span {
   margin-top: -3px;
   font-size: 24px;
   line-height: 1;
 }
 
-.admin-menu[open] > summary,
-.admin-menu > summary:hover {
+.actions-menu[open] > summary,
+.actions-menu > summary:hover {
   background: #fff;
   border-color: #9ca3af;
 }
 
-.admin-menu-popover {
+.actions-menu-popover {
   position: absolute;
   z-index: 50;
   top: calc(100% + 8px);
@@ -278,12 +235,6 @@ button {
 
 .menu-action:hover { background: #f3f4f6; }
 
-.menu-separator {
-  height: 1px;
-  margin: 5px 4px;
-  background: #eef0f2;
-}
-
 /* Rename only makes sense when a ledger detail is open. */
 #app-view:not(.detail-open) #rename-ledger-button {
   display: none !important;
@@ -294,7 +245,7 @@ button {
 .toast {
   position: fixed;
   z-index: 80;
-  top: 20px;
+  top: calc(20px + env(safe-area-inset-top));
   left: 50%;
   max-width: min(520px, calc(100% - 32px));
   padding: 11px 15px;
@@ -515,8 +466,6 @@ button {
 }
 
 .member-row:last-child { border-bottom: 0; }
-.member-row.readonly { grid-template-columns: minmax(150px, 1fr) minmax(140px, auto); }
-
 .member-rank {
   display: inline-block;
   width: 28px;
@@ -580,14 +529,34 @@ td { font-variant-numeric: tabular-nums; }
 
 /* Dialogs */
 
+.data-options {
+  display: grid;
+  gap: 16px;
+}
+
+.data-option {
+  display: grid;
+  gap: 6px;
+}
+
+.data-status {
+  margin: 0;
+  color: #065f46;
+}
+
+.data-status.form-error {
+  color: #991b1b;
+}
+
 #adjust-dialog,
 #rename-ledger-dialog,
 #delete-dialog,
 #delete-member-dialog,
-#password-dialog,
+#data-dialog,
 #add-member-dialog {
   width: min(500px, calc(100% - 28px));
-  max-height: calc(100dvh - 28px);
+  max-height: calc(100dvh - 28px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+  inset-block: env(safe-area-inset-top) env(safe-area-inset-bottom);
   overflow-y: auto;
   padding: 0;
   border: 0;
@@ -599,7 +568,7 @@ td { font-variant-numeric: tabular-nums; }
 #rename-ledger-dialog::backdrop,
 #delete-dialog::backdrop,
 #delete-member-dialog::backdrop,
-#password-dialog::backdrop,
+#data-dialog::backdrop,
 #add-member-dialog::backdrop {
   background: rgba(17, 24, 39, 0.45);
 }
@@ -760,8 +729,8 @@ td { font-variant-numeric: tabular-nums; }
 
 @media (max-width: 640px) {
   .shell {
-    width: min(100% - 22px, 1120px);
-    padding-top: 18px;
+    padding-inline: calc(11px + env(safe-area-inset-left)) calc(11px + env(safe-area-inset-right));
+    padding-top: calc(18px + env(safe-area-inset-top));
   }
 
   .center-card {
@@ -780,10 +749,6 @@ td { font-variant-numeric: tabular-nums; }
 
   .topbar-actions {
     gap: 6px;
-  }
-
-  .account-email {
-    max-width: min(31vw, 150px);
   }
 
   .toolbar-card {
@@ -888,7 +853,7 @@ td { font-variant-numeric: tabular-nums; }
     font-size: 12px;
   }
 
-  .admin-menu > summary {
+  .actions-menu > summary {
     width: 36px;
     height: 36px;
   }

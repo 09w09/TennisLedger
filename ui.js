@@ -80,29 +80,29 @@
     characterData: true
   });
 
-  const adminMenu = document.querySelector(".admin-menu");
-  const adminMenuSummary = adminMenu?.querySelector("summary");
+  const actionsMenu = document.querySelector(".actions-menu");
+  const actionsMenuSummary = actionsMenu?.querySelector("summary");
 
-  function closeAdminMenu({ restoreFocus = false } = {}) {
-    const wasOpen = adminMenu?.hasAttribute("open") ?? false;
-    adminMenu?.removeAttribute("open");
-    if (restoreFocus && wasOpen) adminMenuSummary?.focus();
+  function closeActionsMenu({ restoreFocus = false } = {}) {
+    const wasOpen = actionsMenu?.hasAttribute("open") ?? false;
+    actionsMenu?.removeAttribute("open");
+    if (restoreFocus && wasOpen) actionsMenuSummary?.focus();
   }
 
-  adminMenu?.addEventListener("click", (event) => {
-    if (event.target.closest(".menu-action")) closeAdminMenu();
+  actionsMenu?.addEventListener("click", (event) => {
+    if (event.target.closest(".menu-action")) closeActionsMenu();
   });
 
   document.addEventListener("click", (event) => {
-    if (adminMenu?.hasAttribute("open") && !adminMenu.contains(event.target)) {
-      closeAdminMenu();
+    if (actionsMenu?.hasAttribute("open") && !actionsMenu.contains(event.target)) {
+      closeActionsMenu();
     }
   });
 
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && adminMenu?.hasAttribute("open")) {
+    if (event.key === "Escape" && actionsMenu?.hasAttribute("open")) {
       event.preventDefault();
-      closeAdminMenu({ restoreFocus: true });
+      closeActionsMenu({ restoreFocus: true });
     }
   });
 
