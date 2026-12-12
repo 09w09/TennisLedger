@@ -50,7 +50,7 @@ jobs:
           npm run sync:android
       - name: Build Android APK
         working-directory: android
-        run: ./gradlew --no-daemon :app:assembleDebug
+        run: ./gradlew --no-daemon --init-script ../.github/maven-mirror.init.gradle :app:assembleDebug
       - name: Verify APK and prepare artifact
         run: |
           mkdir apk

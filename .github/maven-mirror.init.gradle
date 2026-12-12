@@ -1,0 +1,11 @@
+// Use the Maven Central mirror for CI, including Capacitor's Gradle projects.
+def useCentralMirror = { MavenArtifactRepository repository ->
+    if (repository.url?.host == 'repo.maven.apache.org') {
+        repository.setUrl('https://maven-central.storage-download.googleapis.com/maven2/')
+    }
+}
+
+gradle.beforeProject { project ->
+    project.buildscript.repositories.withType(MavenArtifactRepository).all(useCentralMirror)
+    project.repositories.withType(MavenArtifactRepository).all(useCentralMirror)
+}
