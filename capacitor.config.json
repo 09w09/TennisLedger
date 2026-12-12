@@ -4,7 +4,8 @@
   "webDir": "www",
   "android": {
     "allowMixedContent": false,
-    "minWebViewVersion": 108
+    "minWebViewVersion": 108,
+    "loggingBehavior": "none"
   },
   "plugins": {
     "SystemBars": {

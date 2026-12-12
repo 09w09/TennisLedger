@@ -31,6 +31,7 @@
               <div class="actions-menu-popover">
                 <button id="rename-ledger-button" class="menu-action" type="button">修改账本名称</button>
                 <button id="data-menu-button" class="menu-action" type="button">备份、导入与导出</button>
+                <button id="web-import-menu-button" class="menu-action" type="button">从网页版导入</button>
               </div>
             </details>
           </div>
@@ -353,6 +354,41 @@
         </div>
       </div>
       <p id="data-status" class="data-status hidden" role="status"></p>
+    </div>
+  </dialog>
+
+  <dialog id="web-import-dialog" aria-labelledby="web-import-title">
+    <div class="dialog-card">
+      <div class="dialog-heading">
+        <h2 id="web-import-title">从网页版导入</h2>
+        <button id="web-import-close-button" class="icon-button" type="button" aria-label="关闭">×</button>
+      </div>
+
+      <form id="web-import-form" method="dialog" class="data-options" autocomplete="off">
+        <p class="muted small">请联网并使用原网页版的管理员邮箱和密码。</p>
+        <label>
+          <span>管理员邮箱</span>
+          <input id="web-import-email" type="email" required autocapitalize="none" spellcheck="false">
+        </label>
+        <label>
+          <span>密码</span>
+          <input id="web-import-password" type="password" required>
+        </label>
+        <div class="dialog-actions">
+          <button id="web-import-cancel-button" class="ghost" type="button">取消</button>
+          <button id="web-import-read-button" class="primary" type="submit">登录并读取账本</button>
+        </div>
+      </form>
+
+      <section id="web-import-preview" class="data-options hidden">
+        <p id="web-import-preview-counts" class="muted" tabindex="-1"></p>
+        <p class="delete-warning">确认导入后，网页版数据将替换本机的全部账本。如需保留现有账本，请先保存 JSON 备份。</p>
+        <div class="dialog-actions">
+          <button id="web-import-preview-cancel-button" class="ghost" type="button">取消</button>
+          <button id="web-import-apply-button" class="danger" type="button">确认导入并替换</button>
+        </div>
+      </section>
+      <p id="web-import-status" class="data-status hidden" role="status"></p>
     </div>
   </dialog>
 

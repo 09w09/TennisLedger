@@ -12,6 +12,7 @@ assert(apk && /^emulator-\d+$/.test(serial), "Usage: node tests/android-smoke.mj
 const appId = "com.tennisledger.local";
 const downloads = "/sdcard/Download";
 const malformedFile = "tennisledger-qa-invalid.json";
+const webImportFile = "tennisledger-qa-web-source.json";
 const pickerDump = "/data/local/tmp/tennisledger-qa-uiautomator.xml";
 const scratch = mkdtempSync(join(tmpdir(), "tennisledger-qa-"));
 const deviceFiles = new Set();
@@ -209,6 +210,117 @@ function closeConnection() {
   forwardPort = undefined;
 }
 
+async function openWebImport() {
+  await click(".actions-menu summary");
+  await click("#web-import-menu-button");
+  await expectText("#web-import-dialog", "从网页版导入");
+}
+
+async function quitWebImport() {
+  await eventually(() => inPage(() => !document.querySelector("#web-import-dialog").open),
+    "web import dialog closed");
+}
+
+async function sendWebLogin() {
+  await fill("#web-import-email", "ledger-qa@example.test");
+  await fill("#web-import-password", "synthetic-web-import-password");
+  await click("#web-import-read-button");
+  assert.equal(await inPage(() => document.querySelector("#web-import-password").value), "");
+}
+
+async function testWebImport() {
+  const date = "2026-12-12T00:00:00.000Z";
+  const fixture = {
+    format: "tennisledger-supabase",
+    version: 1,
+    ledgers: [{ id: "1", name: "网页版迁移验收", created_at: date, deleted_at: null }],
+    members: [{ id: "1", ledger_id: "1", name: "网页用户", balance: "48.25", created_at: date }],
+    transactions: [{
+      id: "1", ledger_id: "1", member_id: "1", member_name: "网页用户", amount: "48.25",
+      balance_before: "0.00", balance_after: "48.25", note: "初始余额", created_at: date
+    }]
+  };
+  const fixturePath = join(scratch, webImportFile);
+  writeFileSync(fixturePath, JSON.stringify(fixture));
+  adb("push", fixturePath, `${downloads}/${webImportFile}`);
+  deviceFiles.add(webImportFile);
+
+  // Replace only the web-import bridge methods. Confirmation still exercises
+  // Android's picker and the real SQLite restore while networking is disabled.
+  await inPage(() => {
+    const cap = window.Capacitor;
+    const nativePromise = cap.nativePromise;
+    const trace = { allowLogin: false, prepared: false, read: 0, discard: 0, apply: 0, credentialsMatched: false };
+    window.webImportSmokeTrace = trace;
+    cap.nativePromise = async function (plugin, method, options) {
+      if (plugin === "TennisLedger") {
+        switch (method) {
+          case "prepareWebImport":
+            trace.read += 1;
+            trace.credentialsMatched = options.email === "ledger-qa@example.test"
+              && options.password === "synthetic-web-import-password";
+            if (!trace.allowLogin) throw new Error("测试登录失败");
+            trace.prepared = true;
+            return { ledgers: 1, members: 1, transactions: 1 };
+          case "discardWebImport":
+            trace.discard += 1;
+            trace.prepared = false;
+            return {};
+          case "applyWebImport":
+            trace.apply += 1;
+            if (!trace.prepared) throw new Error("测试预览已失效");
+            trace.prepared = false;
+            return nativePromise.call(this, plugin, "importBackup", {});
+        }
+      }
+      return nativePromise.call(this, plugin, method, options);
+    };
+  });
+
+  await click("#back-button");
+  await expectCount(".ledger-card", 2);
+  await openWebImport();
+  await click("#web-import-cancel-button");
+  await quitWebImport();
+  assert.equal(await inPage(() => window.webImportSmokeTrace.read), 0);
+
+  await openWebImport();
+  await sendWebLogin();
+  await expectText("#web-import-status", "测试登录失败");
+  assert.equal(await inPage(() => window.webImportSmokeTrace.credentialsMatched), true);
+  assert.equal(await inPage(() => window.webImportSmokeTrace.apply), 0);
+  await expectCount(".ledger-card", 2);
+
+  await inPage(() => { window.webImportSmokeTrace.allowLogin = true; });
+  await sendWebLogin();
+  await expectText("#web-import-preview-counts", "1 个账本、1 位用户、1 条流水");
+  await expectText("#web-import-preview", "替换");
+  assert.equal(await inPage(() => window.webImportSmokeTrace.apply), 0);
+
+  const discardsBeforePreviewCancel = await inPage(() => window.webImportSmokeTrace.discard);
+  await click("#web-import-preview-cancel-button");
+  await quitWebImport();
+  assert.equal(await inPage(() => window.webImportSmokeTrace.discard), discardsBeforePreviewCancel + 1);
+  assert.equal(await inPage(() => window.webImportSmokeTrace.prepared), false);
+  await expectCount(".ledger-card", 2);
+
+  await openWebImport();
+  await sendWebLogin();
+  await expectText("#web-import-preview-counts", "1 个账本、1 位用户、1 条流水");
+  await click("#web-import-apply-button");
+  await pickerDownloads();
+  await pickerTap((node) => node.text === webImportFile || node["content-desc"] === webImportFile, webImportFile);
+  await quitWebImport();
+  assert.equal(await inPage(() => window.webImportSmokeTrace.apply), 1);
+  await expectCount(".ledger-card", 1);
+  await expectText(".ledger-card", "网页版迁移验收");
+  await click(".ledger-card button");
+  await expectText("#member-list", "网页用户");
+  await expectText("#total-balance", "¥48.25");
+  await expectCount("#transaction-list tr", 1);
+  console.log("PASS web import UI with simulated authentication, preview, cancellation and real SQLite replacement");
+}
+
 async function run() {
   assert.match(adb("shell", "getprop", "ro.kernel.qemu"), /^1$/, "Use a disposable emulator");
   emulatorVerified = true;
@@ -220,6 +332,7 @@ async function run() {
   await startApp();
   await expectText("#ledger-empty", "还没有账本");
   await expectCount("#login-view, #logout-button, #copy-share-link-button", 0);
+  assert.equal(await inPage(() => document.querySelector("#web-import-dialog").open), false);
   assert.deepEqual(await inPage(() => performance.getEntriesByType("resource").filter((entry) =>
     new URL(entry.name).origin !== location.origin).map((entry) => entry.name)), []);
 
@@ -362,6 +475,8 @@ async function run() {
   await click("#load-more-transactions-button");
   await expectCount("#transaction-list tr", 102);
   console.log("PASS concurrent overdraft rolls back and transaction pagination has no gaps");
+
+  await testWebImport();
 }
 
 try {

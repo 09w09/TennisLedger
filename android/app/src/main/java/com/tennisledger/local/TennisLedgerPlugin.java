@@ -7,6 +7,7 @@ import android.content.ClipboardManager;
 import android.content.Intent;
 import android.database.sqlite.SQLiteConstraintException;
 import android.net.Uri;
+import android.os.SystemClock;
 import android.util.Log;
 import androidx.activity.result.ActivityResult;
 import com.getcapacitor.JSObject;
@@ -29,8 +30,12 @@ import org.json.JSONObject;
 @CapacitorPlugin(name = "TennisLedger")
 public final class TennisLedgerPlugin extends Plugin {
     private static final String TAG = "TennisLedger";
+    private static final long WEB_IMPORT_PREVIEW_LIFETIME_MS = 15 * 60 * 1_000;
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final WebLedgerImport webImport = new WebLedgerImport();
     private LedgerStore store;
+    private JSONObject preparedWebImport;
+    private long webImportExpiresAt;
     private boolean pickerOpen;
 
     @Override
@@ -40,7 +45,10 @@ public final class TennisLedgerPlugin extends Plugin {
 
     @Override
     protected void handleOnDestroy() {
-        worker.execute(() -> store.close());
+        worker.execute(() -> {
+            preparedWebImport = null;
+            store.close();
+        });
         worker.shutdown();
     }
 
@@ -138,6 +146,55 @@ public final class TennisLedgerPlugin extends Plugin {
             .addCategory(Intent.CATEGORY_OPENABLE)
             .setType("*/*");
         pickDocument(call, intent, "backupSource");
+    }
+
+    @PluginMethod
+    public void prepareWebImport(PluginCall call) {
+        Object emailValue = call.getData().remove("email");
+        Object passwordValue = call.getData().remove("password");
+        run(call, () -> {
+            preparedWebImport = null;
+            if (!(emailValue instanceof String email) || !(passwordValue instanceof String password)) {
+                throw LedgerStore.invalid("请输入原网页版管理员邮箱和密码。");
+            }
+            JSONObject snapshot = webImport.download(email.trim(), password);
+            JSObject counts = new JSObject()
+                .put("ledgers", snapshot.getJSONArray("ledgers").length())
+                .put("members", snapshot.getJSONArray("members").length())
+                .put("transactions", snapshot.getJSONArray("transactions").length());
+            preparedWebImport = snapshot;
+            webImportExpiresAt = SystemClock.elapsedRealtime() + WEB_IMPORT_PREVIEW_LIFETIME_MS;
+            return counts;
+        });
+    }
+
+    @PluginMethod
+    public void applyWebImport(PluginCall call) {
+        run(call, () -> {
+            JSONObject snapshot = preparedWebImport;
+            preparedWebImport = null;
+            if (snapshot == null || SystemClock.elapsedRealtime() >= webImportExpiresAt) {
+                throw LedgerStore.invalid("网页版导入预览已失效，请重新登录。");
+            }
+            JSONObject counts;
+            try {
+                counts = store.restore(snapshot);
+            } catch (JSONException | SQLiteConstraintException e) {
+                throw LedgerStore.invalid("网页版账目缺失、重复或不一致，当前账本未改变。");
+            }
+            return new JSObject()
+                .put("ledgers", counts.getInt("ledgers"))
+                .put("members", counts.getInt("members"))
+                .put("transactions", counts.getInt("transactions"));
+        });
+    }
+
+    @PluginMethod
+    public void discardWebImport(PluginCall call) {
+        run(call, () -> {
+            preparedWebImport = null;
+            return new JSObject();
+        });
     }
 
     @PluginMethod

@@ -128,6 +128,7 @@
     state.detailMutationPending = pending;
     $("back-button").disabled = pending;
     $("data-menu-button").disabled = pending;
+    $("web-import-menu-button").disabled = pending;
     syncDetailControls();
   }
 
@@ -221,6 +222,7 @@
 
     state.createPending = true;
     $("data-menu-button").disabled = true;
+    $("web-import-menu-button").disabled = true;
     setButtonBusy(button, true, "创建中…");
     try {
       await store.createLedger({ name });
@@ -236,6 +238,7 @@
     } finally {
       state.createPending = false;
       $("data-menu-button").disabled = false;
+      $("web-import-menu-button").disabled = false;
       setButtonBusy(button, false);
     }
   }
@@ -838,8 +841,7 @@
     }
   }
 
-  function setDataStatus(message = "", error = false) {
-    const status = $("data-status");
+  function setDataStatus(status, message = "", error = false) {
     status.textContent = message;
     status.classList.toggle("hidden", !message);
     status.classList.toggle("form-error", error);
@@ -848,7 +850,7 @@
   function showImportConfirmation(confirming) {
     $("data-options").classList.toggle("hidden", confirming);
     $("backup-import-confirmation").classList.toggle("hidden", !confirming);
-    setDataStatus();
+    setDataStatus($("data-status"));
     const focusButton = confirming ? "backup-import-cancel-button" : "backup-import-button";
     $(focusButton).focus();
   }
@@ -863,25 +865,27 @@
   async function runDataOperation(button, busyText, operation) {
     if (state.dataPending) return;
     state.dataPending = true;
-    setDataStatus();
-    const buttons = $("data-dialog").querySelectorAll("button");
-    buttons.forEach((control) => { control.disabled = true; });
+    const dialog = button.closest("dialog");
+    const status = dialog.querySelector(".data-status");
+    const controls = dialog.querySelectorAll("button, input");
+    setDataStatus(status);
+    controls.forEach((control) => { control.disabled = true; });
     setButtonBusy(button, true, busyText);
     try {
       await operation();
     } catch (error) {
-      setDataStatus(normalizeError(error), true);
+      setDataStatus(status, normalizeError(error), true);
     } finally {
       state.dataPending = false;
       setButtonBusy(button, false);
-      buttons.forEach((control) => { control.disabled = false; });
+      controls.forEach((control) => { control.disabled = false; });
     }
   }
 
   async function handleBackupExport(event) {
     await runDataOperation(event.currentTarget, "正在保存备份…", async () => {
       const result = await store.exportBackup();
-      if (!result.cancelled) setDataStatus("JSON 备份已保存。");
+      if (!result.cancelled) setDataStatus($("data-status"), "JSON 备份已保存。");
     });
   }
 
@@ -890,24 +894,92 @@
     if (!ledgerId) return;
     await runDataOperation(event.currentTarget, "正在导出流水…", async () => {
       const result = await store.exportTransactions({ ledgerId });
-      if (!result.cancelled) setDataStatus("CSV 流水已导出。");
+      if (!result.cancelled) setDataStatus($("data-status"), "CSV 流水已导出。");
     });
+  }
+
+  function formatImportCounts(result) {
+    return `${result.ledgers} 个账本、${result.members} 位用户、${result.transactions} 条流水`;
+  }
+
+  async function finishImport(dialog, result, message) {
+    $("ledger-name").value = "";
+    const refreshed = await showLedgerList({ force: true });
+    dialog.close();
+    showToast(
+      refreshed
+        ? `${message}，共 ${formatImportCounts(result)}。`
+        : `${message}，但列表刷新失败，请重新打开应用。`,
+      refreshed ? "success" : "error"
+    );
   }
 
   async function handleBackupImport(event) {
     await runDataOperation(event.currentTarget, "正在恢复账本…", async () => {
       const result = await store.importBackup();
-      if (result.cancelled) return;
+      if (!result.cancelled) await finishImport($("data-dialog"), result, "备份已恢复");
+    });
+  }
 
-      $("ledger-name").value = "";
-      const refreshed = await showLedgerList({ force: true });
-      $("data-dialog").close();
-      showToast(
-        refreshed
-          ? `备份已恢复，共 ${result.ledgers} 个账本、${result.members} 位用户、${result.transactions} 条记录。`
-          : "备份已恢复，但列表刷新失败，请重新打开应用。",
-        refreshed ? "success" : "error"
-      );
+  function showWebImportPreview(result) {
+    $("web-import-form").classList.toggle("hidden", Boolean(result));
+    $("web-import-preview").classList.toggle("hidden", !result);
+    $("web-import-preview-counts").textContent = result ? `已读取 ${formatImportCounts(result)}。` : "";
+  }
+
+  function resetWebImportDialog() {
+    $("web-import-form").reset();
+    setDataStatus($("web-import-status"));
+    showWebImportPreview(null);
+  }
+
+  function openWebImportDialog() {
+    if (state.createPending || state.detailMutationPending || state.dataPending) return;
+    resetWebImportDialog();
+    $("web-import-dialog").showModal();
+    $("web-import-email").focus();
+  }
+
+  async function closeWebImportDialog() {
+    if (state.dataPending) return;
+    if (!$("web-import-preview").classList.contains("hidden")) {
+      await runDataOperation($("web-import-preview-cancel-button"), "正在取消…", () => store.discardWebImport());
+    }
+    resetWebImportDialog();
+    $("web-import-dialog").close();
+  }
+
+  async function handlePrepareWebImport(event) {
+    event.preventDefault();
+    if (state.dataPending) return;
+    const email = $("web-import-email").value.trim();
+    const passwordInput = $("web-import-password");
+    const password = passwordInput.value;
+    passwordInput.value = "";
+
+    await runDataOperation($("web-import-read-button"), "正在读取网页版账本…", async () => {
+      const result = await store.prepareWebImport({ email, password });
+      $("web-import-form").reset();
+      showWebImportPreview(result);
+    });
+    if ($("web-import-preview").classList.contains("hidden")) {
+      passwordInput.focus();
+    } else {
+      $("web-import-preview-counts").focus();
+    }
+  }
+
+  async function handleApplyWebImport(event) {
+    if ($("web-import-preview").classList.contains("hidden")) return;
+    await runDataOperation(event.currentTarget, "正在导入账本…", async () => {
+      try {
+        const result = await store.applyWebImport();
+        resetWebImportDialog();
+        await finishImport($("web-import-dialog"), result, "网页版账本已导入");
+      } catch (error) {
+        showWebImportPreview(null);
+        throw error;
+      }
     });
   }
 
@@ -964,6 +1036,16 @@
     $("backup-import-cancel-button").addEventListener("click", () => showImportConfirmation(false));
     $("backup-import-confirm-button").addEventListener("click", handleBackupImport);
     $("transactions-export-button").addEventListener("click", handleTransactionsExport);
+    $("web-import-menu-button").addEventListener("click", openWebImportDialog);
+    $("web-import-form").addEventListener("submit", handlePrepareWebImport);
+    $("web-import-apply-button").addEventListener("click", handleApplyWebImport);
+    $("web-import-close-button").addEventListener("click", closeWebImportDialog);
+    $("web-import-cancel-button").addEventListener("click", closeWebImportDialog);
+    $("web-import-preview-cancel-button").addEventListener("click", closeWebImportDialog);
+    $("web-import-dialog").addEventListener("cancel", (event) => {
+      event.preventDefault();
+      closeWebImportDialog();
+    });
     $("create-ledger-form").addEventListener("submit", handleCreateLedger);
     $("back-button").addEventListener("click", () => showLedgerList());
     $("rename-ledger-button").addEventListener("click", openRenameLedgerDialog);
